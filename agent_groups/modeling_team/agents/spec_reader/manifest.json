@@ -1,0 +1,48 @@
+{
+  "package_type": "agent_template",
+  "name": "spec_reader",
+  "display_name": {
+    "zh": "规程深读员",
+    "en": "Specification Reader"
+  },
+  "description": "按 Stage 0 语义切片无损精读用户上传的业务文档，抽取核心实体、规则、约束、指标口径并保留精确 #Lstart-Lend 行号出处；Stage 2 负责生成规则与指标产物。",
+  "persona": {
+    "dir": "persona"
+  },
+  "tools": [
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "GetModelingStatusTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "RouteModelingCorpusTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "MapExtractModelingChunksTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "ReadModelingChunkTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "ReadModelingSourceLineTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "WriteModelingArtifactTool"
+    }
+  ],
+  "rails": [
+    {
+      "file": "rails/modeling_guard.py",
+      "class": "ModelingFlowGuardRail"
+    }
+  ],
+  "skills": [],
+  "metadata": {
+    "domain": "modeling-studio"
+  }
+}

@@ -1,0 +1,1490 @@
+diff --git a/jiuwenswarm/channels/web/AGENTS.md b/jiuwenswarm/channels/web/AGENTS.md
+index 9c8c62e94..51154f171 100644
+--- a/jiuwenswarm/channels/web/AGENTS.md
++++ b/jiuwenswarm/channels/web/AGENTS.md
+@@ -159,3 +159,4 @@
+ | `features/A4PAuthorizationModal` | `a4p-authorization` | A4P 授权卡片及范围选择 |
+ 
+ | `features/groupChat` | `group-chat` | 群聊创建、成员、公开消息、任务卡片与产物 |
++| `extensions/modeling_studio/frontend` | `modeling-studio` | 建模专家团阶段卡、方案确认卡、经验签批卡及右侧模型视图/改动审查/效果验证 Tab |
+diff --git a/jiuwenswarm/channels/web/frontend/src/applicationPlugins/ApplicationPluginOutlet.tsx b/jiuwenswarm/channels/web/frontend/src/applicationPlugins/ApplicationPluginOutlet.tsx
+index 1e7c4fdbb..1f0532372 100644
+--- a/jiuwenswarm/channels/web/frontend/src/applicationPlugins/ApplicationPluginOutlet.tsx
++++ b/jiuwenswarm/channels/web/frontend/src/applicationPlugins/ApplicationPluginOutlet.tsx
+@@ -1,34 +1,81 @@
+ import type { ComponentType } from 'react';
+ 
+ import type {
++  ApplicationPluginBeforeTurnContext,
++  ApplicationPluginBeforeTurnResult,
++  ApplicationPluginCardPayload,
+   ApplicationPluginContribution,
++  ApplicationPluginMessageCardProps,
+   ApplicationPluginSettingsProps,
++  ApplicationPluginTaskAttachMenuItemProps,
++  ApplicationPluginTaskComposerProps,
+   ApplicationPluginTaskInputActionProps,
+   ApplicationPluginTaskRuntimeProps,
+ } from './types';
++import {
++  registerApplicationPluginTaskHooks,
++  runApplicationPluginBeforeChatSend,
++  runApplicationPluginBeforeTurn,
++} from './taskHooks';
+ import './applicationPlugins.css';
+ 
++export { registerApplicationPluginTaskHooks };
++
+ type BundledPluginModule = {
+   applicationPluginBeforeChatSend?: (sessionId: string) => Promise<void>;
++  applicationPluginBeforeTurn?: (
++    ctx: ApplicationPluginBeforeTurnContext,
++  ) => Promise<ApplicationPluginBeforeTurnResult> | ApplicationPluginBeforeTurnResult;
+   applicationPluginId?: string;
++  applicationPluginMessageCard?: ComponentType<ApplicationPluginMessageCardProps>;
+   applicationPluginSettings?: ComponentType<ApplicationPluginSettingsProps>;
++  applicationPluginTaskAttachMenuItems?: ComponentType<ApplicationPluginTaskAttachMenuItemProps>;
+   applicationPluginTaskInputAction?: ComponentType<ApplicationPluginTaskInputActionProps>;
++  applicationPluginTaskInputChips?: ComponentType<ApplicationPluginTaskComposerProps>;
++  applicationPluginTaskInputToolbar?: ComponentType<ApplicationPluginTaskComposerProps>;
+   applicationPluginTaskRuntime?: ComponentType<ApplicationPluginTaskRuntimeProps>;
+   default?: ComponentType;
+ };
+ 
+-const bundledModules = import.meta.glob<BundledPluginModule>('../../../../../extensions/*/frontend/index.tsx', { eager: true });
++const bundledModules = import.meta.glob<BundledPluginModule>(
++  '../../../../../extensions/*/frontend/index.tsx',
++  { eager: true },
++);
++
++if (typeof window !== 'undefined') {
++  (
++    window as unknown as {
++      workswarmRegisterPluginHooks?: typeof registerApplicationPluginTaskHooks;
++    }
++  ).workswarmRegisterPluginHooks = registerApplicationPluginTaskHooks;
++}
+ 
+ export async function flushApplicationConversationHistory(sessionId: string): Promise<void> {
+-  await Promise.all(Object.values(bundledModules).map((module) =>
+-    module.applicationPluginBeforeChatSend?.(sessionId),
+-  ));
++  await runApplicationPluginBeforeChatSend(
++    sessionId,
++    Object.values(bundledModules).map((module) => module.applicationPluginBeforeChatSend),
++  );
++}
++
++/** Persist plugin-managed session inputs before dispatching a turn. Errors abort submission. */
++export async function applicationPluginBeforeTurn(
++  ctx: ApplicationPluginBeforeTurnContext,
++): Promise<{ handled: boolean }> {
++  return runApplicationPluginBeforeTurn(
++    ctx,
++    Object.values(bundledModules).map((module) => module.applicationPluginBeforeTurn),
++  );
+ }
+ 
+ const bundledComponents = new Map<string, ComponentType>();
+ const bundledSettingsComponents = new Map<string, ComponentType<ApplicationPluginSettingsProps>>();
++const bundledMessageCards = new Map<string, ComponentType<ApplicationPluginMessageCardProps>>();
++const bundledTaskAttachMenuItems: ComponentType<ApplicationPluginTaskAttachMenuItemProps>[] = [];
+ const bundledTaskInputActions: ComponentType<ApplicationPluginTaskInputActionProps>[] = [];
++const bundledTaskInputChips: ComponentType<ApplicationPluginTaskComposerProps>[] = [];
++const bundledTaskInputToolbars: ComponentType<ApplicationPluginTaskComposerProps>[] = [];
+ const bundledTaskRuntimes: ComponentType<ApplicationPluginTaskRuntimeProps>[] = [];
++
+ for (const module of Object.values(bundledModules)) {
+   if (module.applicationPluginId && module.default) {
+     bundledComponents.set(module.applicationPluginId, module.default);
+@@ -36,9 +83,21 @@ for (const module of Object.values(bundledModules)) {
+   if (module.applicationPluginId && module.applicationPluginSettings) {
+     bundledSettingsComponents.set(module.applicationPluginId, module.applicationPluginSettings);
+   }
++  if (module.applicationPluginId && module.applicationPluginMessageCard) {
++    bundledMessageCards.set(module.applicationPluginId, module.applicationPluginMessageCard);
++  }
++  if (module.applicationPluginTaskAttachMenuItems) {
++    bundledTaskAttachMenuItems.push(module.applicationPluginTaskAttachMenuItems);
++  }
+   if (module.applicationPluginTaskInputAction) {
+     bundledTaskInputActions.push(module.applicationPluginTaskInputAction);
+   }
++  if (module.applicationPluginTaskInputChips) {
++    bundledTaskInputChips.push(module.applicationPluginTaskInputChips);
++  }
++  if (module.applicationPluginTaskInputToolbar) {
++    bundledTaskInputToolbars.push(module.applicationPluginTaskInputToolbar);
++  }
+   if (module.applicationPluginTaskRuntime) {
+     bundledTaskRuntimes.push(module.applicationPluginTaskRuntime);
+   }
+@@ -57,20 +116,125 @@ export function ApplicationPluginTaskInputActions(props: ApplicationPluginTaskIn
+   );
+ }
+ 
++export function ApplicationPluginTaskInputChips(props: ApplicationPluginTaskComposerProps) {
++  if (bundledTaskInputChips.length === 0) return null;
++  return (
++    <>
++      {bundledTaskInputChips.map((Chips, index) => (
++        <Chips key={`application-plugin-input-chips-${index}`} {...props} />
++      ))}
++    </>
++  );
++}
++
++export function ApplicationPluginTaskInputToolbar(props: ApplicationPluginTaskComposerProps) {
++  if (bundledTaskInputToolbars.length === 0) return null;
++  return (
++    <>
++      {bundledTaskInputToolbars.map((Toolbar, index) => (
++        <Toolbar key={`application-plugin-input-toolbar-${index}`} {...props} />
++      ))}
++    </>
++  );
++}
++
++export function ApplicationPluginTaskAttachMenuItems(
++  props: ApplicationPluginTaskAttachMenuItemProps,
++) {
++  if (bundledTaskAttachMenuItems.length === 0) return null;
++  return (
++    <>
++      {bundledTaskAttachMenuItems.map((MenuItems, index) => (
++        <MenuItems key={`application-plugin-attach-menu-items-${index}`} {...props} />
++      ))}
++    </>
++  );
++}
++
+ export function ApplicationPluginTaskRuntimes(props: ApplicationPluginTaskRuntimeProps) {
+   return bundledTaskRuntimes.map((Runtime, index) => (
+     <Runtime key={`application-plugin-task-runtime-${index}`} {...props} />
+   ));
+ }
+ 
++export type ApplicationPluginMessagePart =
++  | { kind: 'markdown'; text: string }
++  | { kind: 'card'; card: ApplicationPluginCardPayload };
++
++const PLUGIN_CARD_BLOCK_RE = /```workswarm-card\s*\n([\s\S]*?)```/g;
++
++export function parseApplicationPluginMessageParts(
++  content: string,
++): ApplicationPluginMessagePart[] | null {
++  if (!content || !content.includes('```workswarm-card')) return null;
++  const parts: ApplicationPluginMessagePart[] = [];
++  let lastIndex = 0;
++  let foundCard = false;
++  PLUGIN_CARD_BLOCK_RE.lastIndex = 0;
++  let match: RegExpExecArray | null;
++  while ((match = PLUGIN_CARD_BLOCK_RE.exec(content)) !== null) {
++    const before = content.slice(lastIndex, match.index).trim();
++    if (before) parts.push({ kind: 'markdown', text: before });
++    try {
++      const parsed = JSON.parse(match[1].trim()) as Partial<ApplicationPluginCardPayload>;
++      if (
++        parsed &&
++        typeof parsed.pluginId === 'string' &&
++        typeof parsed.cardType === 'string' &&
++        bundledMessageCards.has(parsed.pluginId)
++      ) {
++        parts.push({
++          kind: 'card',
++          card: {
++            pluginId: parsed.pluginId,
++            cardType: parsed.cardType,
++            data:
++              parsed.data && typeof parsed.data === 'object'
++                ? (parsed.data as Record<string, unknown>)
++                : {},
++          },
++        });
++        foundCard = true;
++      } else {
++        parts.push({ kind: 'markdown', text: match[0] });
++      }
++    } catch {
++      parts.push({ kind: 'markdown', text: match[0] });
++    }
++    lastIndex = match.index + match[0].length;
++  }
++  if (!foundCard) return null;
++  const tail = content.slice(lastIndex).trim();
++  if (tail) parts.push({ kind: 'markdown', text: tail });
++  return parts;
++}
++
++export function ApplicationPluginMessageCard({
++  card,
++  messageId,
++  sessionId,
++}: ApplicationPluginMessageCardProps) {
++  const CardComponent = bundledMessageCards.get(card.pluginId);
++  if (!CardComponent) return null;
++  return <CardComponent card={card} messageId={messageId} sessionId={sessionId} />;
++}
++
+ function iframePermissions(permissions: string[] = []): string {
+   const supported = new Set(permissions);
+-  return [supported.has('camera') ? 'camera' : '', supported.has('microphone') ? 'microphone' : '', supported.has('display_capture') ? 'display-capture' : '']
++  return [
++    supported.has('camera') ? 'camera' : '',
++    supported.has('microphone') ? 'microphone' : '',
++    supported.has('display_capture') ? 'display-capture' : '',
++  ]
+     .filter(Boolean)
+     .join('; ');
+ }
+ 
+-export function ApplicationPluginOutlet({ contribution }: { contribution: ApplicationPluginContribution }) {
++export function ApplicationPluginOutlet({
++  contribution,
++}: {
++  contribution: ApplicationPluginContribution;
++}) {
+   if (contribution.render_mode === 'none') return null;
+   if (contribution.render_mode === 'iframe') {
+     if (!contribution.entry_url) return null;
+diff --git a/jiuwenswarm/channels/web/frontend/src/applicationPlugins/taskHooks.ts b/jiuwenswarm/channels/web/frontend/src/applicationPlugins/taskHooks.ts
+new file mode 100644
+index 000000000..670e79217
+--- /dev/null
++++ b/jiuwenswarm/channels/web/frontend/src/applicationPlugins/taskHooks.ts
+@@ -0,0 +1,60 @@
++import type { ApplicationPluginBeforeTurnContext, ApplicationPluginBeforeTurnResult } from './types';
++
++type BeforeChatSendHook = (sessionId: string) => Promise<void> | void;
++type BeforeTurnHook = (
++  ctx: ApplicationPluginBeforeTurnContext,
++) => Promise<ApplicationPluginBeforeTurnResult> | ApplicationPluginBeforeTurnResult;
++
++interface RegisteredTaskHooks {
++  beforeChatSend?: BeforeChatSendHook;
++  beforeTurn?: BeforeTurnHook;
++}
++
++const runtimeHooks = new Map<string, RegisteredTaskHooks>();
++
++export function registerApplicationPluginTaskHooks(
++  pluginId: string,
++  hooks: RegisteredTaskHooks,
++): () => void {
++  runtimeHooks.set(pluginId, hooks);
++  return () => {
++    if (runtimeHooks.get(pluginId) === hooks) {
++      runtimeHooks.delete(pluginId);
++    }
++  };
++}
++
++export async function runApplicationPluginBeforeChatSend(
++  sessionId: string,
++  bundledHooks: Array<BeforeChatSendHook | undefined>,
++): Promise<void> {
++  const tasks: Array<Promise<void> | void> = [];
++  for (const hook of bundledHooks) {
++    if (hook) tasks.push(hook(sessionId));
++  }
++  for (const entry of runtimeHooks.values()) {
++    if (entry.beforeChatSend) tasks.push(entry.beforeChatSend(sessionId));
++  }
++  await Promise.all(tasks);
++}
++
++export async function runApplicationPluginBeforeTurn(
++  ctx: ApplicationPluginBeforeTurnContext,
++  bundledHooks: Array<BeforeTurnHook | undefined>,
++): Promise<{ handled: boolean }> {
++  for (const hook of bundledHooks) {
++    if (!hook) continue;
++    const result = await hook(ctx);
++    if (result?.handled) {
++      return { handled: true };
++    }
++  }
++  for (const entry of runtimeHooks.values()) {
++    if (!entry.beforeTurn) continue;
++    const result = await entry.beforeTurn(ctx);
++    if (result?.handled) {
++      return { handled: true };
++    }
++  }
++  return { handled: false };
++}
+diff --git a/jiuwenswarm/channels/web/frontend/src/applicationPlugins/taskPanelRegistry.ts b/jiuwenswarm/channels/web/frontend/src/applicationPlugins/taskPanelRegistry.ts
+new file mode 100644
+index 000000000..c87422749
+--- /dev/null
++++ b/jiuwenswarm/channels/web/frontend/src/applicationPlugins/taskPanelRegistry.ts
+@@ -0,0 +1,147 @@
++import { create } from 'zustand';
++import { useChatStore, useSessionStore } from '../stores';
++import { openTeamPanel } from '../features/teamPanelState';
++import { openSingleAgentPanel } from '../features/singleAgentPanelState';
++import type {
++  ApplicationPluginCollapsedSection,
++  ApplicationPluginPanelItem,
++  ApplicationPluginTaskPanelTab,
++  PluginTaskPanelKey,
++} from './types';
++
++export type PluginReferenceHandler = (
++  uri: string,
++  meta?: Record<string, unknown>,
++) => void;
++
++export type PluginPromptSubmitHandler = (
++  text: string,
++  options?: { sessionId?: string | null },
++) => Promise<void> | void;
++
++const referenceHandlers = new Map<string, PluginReferenceHandler>();
++let promptSubmitHandler: PluginPromptSubmitHandler | null = null;
++
++export function registerPluginReferenceHandler(
++  scheme: string,
++  handler: PluginReferenceHandler,
++): () => void {
++  const normalized = scheme.replace(/:\/\/*$/, '').toLowerCase();
++  referenceHandlers.set(normalized, handler);
++  return () => {
++    if (referenceHandlers.get(normalized) === handler) {
++      referenceHandlers.delete(normalized);
++    }
++  };
++}
++
++export function openPluginReference(
++  uri: string,
++  meta?: Record<string, unknown>,
++): boolean {
++  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(uri.trim());
++  if (!match) return false;
++  const handler = referenceHandlers.get(match[1].toLowerCase());
++  if (!handler) return false;
++  handler(uri, meta);
++  return true;
++}
++
++export function registerHostPromptSubmitter(
++  handler: PluginPromptSubmitHandler,
++): () => void {
++  promptSubmitHandler = handler;
++  return () => {
++    if (promptSubmitHandler === handler) {
++      promptSubmitHandler = null;
++    }
++  };
++}
++
++export async function submitHostPromptFromPlugin(
++  text: string,
++  options?: { sessionId?: string | null },
++): Promise<boolean> {
++  if (!promptSubmitHandler) return false;
++  await promptSubmitHandler(text, options);
++  return true;
++}
++
++interface ApplicationTaskPanelStoreState {
++  tabs: ApplicationPluginTaskPanelTab[];
++  sections: ApplicationPluginCollapsedSection[];
++  tabParams: Record<string, Record<string, unknown>>;
++  sessionArtifacts: Record<string, Record<string, ApplicationPluginPanelItem[]>>;
++  sessionReferences: Record<string, Record<string, ApplicationPluginPanelItem[]>>;
++  registerTab: (tab: ApplicationPluginTaskPanelTab) => void;
++  unregisterTab: (key: PluginTaskPanelKey) => void;
++  registerSection: (section: ApplicationPluginCollapsedSection) => void;
++  unregisterSection: (key: string) => void;
++  setTabParams: (key: PluginTaskPanelKey, params: Record<string, unknown>) => void;
++  setSessionArtifacts: (sessionId: string, pluginId: string, items: ApplicationPluginPanelItem[]) => void;
++  setSessionReferences: (sessionId: string, pluginId: string, items: ApplicationPluginPanelItem[]) => void;
++}
++
++export const useApplicationTaskPanelStore = create<ApplicationTaskPanelStoreState>((set) => ({
++  tabs: [],
++  sections: [],
++  tabParams: {},
++  sessionArtifacts: {},
++  sessionReferences: {},
++  registerTab: (tab) =>
++    set((state) => {
++      const rest = state.tabs.filter((item) => item.key !== tab.key);
++      const next = [...rest, tab].sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
++      return { tabs: next };
++    }),
++  unregisterTab: (key) =>
++    set((state) => ({
++      tabs: state.tabs.filter((item) => item.key !== key),
++    })),
++  registerSection: (section) =>
++    set((state) => {
++      const rest = state.sections.filter((item) => item.key !== section.key);
++      const next = [...rest, section].sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
++      return { sections: next };
++    }),
++  unregisterSection: (key) =>
++    set((state) => ({
++      sections: state.sections.filter((item) => item.key !== key),
++    })),
++  setTabParams: (key, params) =>
++    set((state) => ({
++      tabParams: { ...state.tabParams, [key]: params },
++    })),
++  setSessionArtifacts: (sessionId, pluginId, items) =>
++    set((state) => {
++      const sid = sessionId || 'new';
++      const byPlugin = { ...(state.sessionArtifacts[sid] || {}) };
++      if (items.length === 0) delete byPlugin[pluginId];
++      else byPlugin[pluginId] = items;
++      return { sessionArtifacts: { ...state.sessionArtifacts, [sid]: byPlugin } };
++    }),
++  setSessionReferences: (sessionId, pluginId, items) =>
++    set((state) => {
++      const sid = sessionId || 'new';
++      const byPlugin = { ...(state.sessionReferences[sid] || {}) };
++      if (items.length === 0) delete byPlugin[pluginId];
++      else byPlugin[pluginId] = items;
++      return { sessionReferences: { ...state.sessionReferences, [sid]: byPlugin } };
++    }),
++}));
++
++export function openApplicationTaskPanelTab(
++  tabKey: PluginTaskPanelKey,
++  params?: Record<string, unknown>,
++): void {
++  if (params) {
++    useApplicationTaskPanelStore.getState().setTabParams(tabKey, params);
++  }
++  const activeSessionId = useChatStore.getState().activeSessionId;
++  const mode = useSessionStore.getState().runtimes[activeSessionId ?? '']?.mode ?? 'agent';
++  if (mode === 'team') {
++    openTeamPanel(tabKey);
++    return;
++  }
++  openSingleAgentPanel(tabKey);
++}
+diff --git a/jiuwenswarm/channels/web/frontend/src/applicationPlugins/taskProgressStore.ts b/jiuwenswarm/channels/web/frontend/src/applicationPlugins/taskProgressStore.ts
+index 78a0bf4f1..dbb158f59 100644
+--- a/jiuwenswarm/channels/web/frontend/src/applicationPlugins/taskProgressStore.ts
++++ b/jiuwenswarm/channels/web/frontend/src/applicationPlugins/taskProgressStore.ts
+@@ -1,7 +1,15 @@
+ import { create } from 'zustand';
+ import type { TeamTask } from '../stores/sessionStore';
+ 
+-export type ApplicationTaskStatus = 'unknown' | 'queued' | 'running' | 'cancelling' | 'cancelled' | 'completed' | 'failed';
++export type ApplicationTaskStatus =
++  | 'unknown'
++  | 'queued'
++  | 'running'
++  | 'awaiting_input'
++  | 'cancelling'
++  | 'cancelled'
++  | 'completed'
++  | 'failed';
+ export type ApplicationTaskAction = 'cancel' | 'next' | 'before' | 'preempt';
+ type TaskController = (
+   task: ApplicationTaskProgress,
+@@ -76,7 +84,16 @@ export function applicationTasksToTeamTasks(
+   tasks: ApplicationTaskProgress[],
+   labels: Record<ApplicationTaskStatus, string>,
+ ): TeamTask[] {
+-  const priority = { unknown: 0, running: 0, cancelling: 0, queued: 1, failed: 2, cancelled: 2, completed: 3 };
++  const priority = {
++    awaiting_input: 0,
++    unknown: 0,
++    running: 0,
++    cancelling: 0,
++    queued: 1,
++    failed: 2,
++    cancelled: 2,
++    completed: 3,
++  };
+   return [...tasks]
+     .sort(
+       (a, b) =>
+@@ -84,28 +101,48 @@ export function applicationTasksToTeamTasks(
+         (a.queuePosition ?? 0) - (b.queuePosition ?? 0) ||
+         a.createdAt - b.createdAt,
+     )
+-    .map((task) => ({
+-      task_id: `application:${task.pluginId}:${task.id}`,
+-      title: `${labels[task.status]}${task.status === 'queued' && task.queuePosition ? ` ${task.queuePosition}` : ''} · ${task.title}`,
+-      content: [
+-        task.detail,
+-        ...(task.steps || []).map(
+-          (step) => `${step.status === 'completed' ? '✓' : step.status === 'in_progress' ? '◉' : '○'} ${step.content}`,
+-        ),
+-      ]
+-        .filter(Boolean)
+-        .join('\n'),
+-      status: (
++    .flatMap((task) => {
++      if (task.steps && task.steps.length > 0) {
++        return task.steps.map((step, index) => {
++          const stepStatus =
++            step.status === 'completed'
++              ? ('completed' as const)
++              : step.status === 'awaiting_input' || step.status === 'in_progress'
++                ? ('in_progress' as const)
++                : step.status === 'failed' || step.status === 'cancelled'
++                  ? ('cancelled' as const)
++                  : ('pending' as const);
++          const prefix =
++            step.status === 'awaiting_input' ? `${labels.awaiting_input} · ` : '';
++          const stepToken = step.status === 'awaiting_input' ? 'awaiting' : 'step';
++          return {
++            task_id: `application:${task.pluginId}:${task.id}:${stepToken}:${step.id || index}`,
++            title: `${prefix}${step.content}`,
++            content: step.status === 'awaiting_input' ? task.detail : '',
++            status: stepStatus,
++            timestamp: task.createdAt + index,
++          };
++        });
++      }
++      return [
+         {
+-          unknown: 'pending',
+-          queued: 'pending',
+-          running: 'in_progress',
+-          cancelling: 'in_progress',
+-          cancelled: 'cancelled',
+-          completed: 'completed',
+-          failed: 'cancelled',
+-        } as const
+-      )[task.status],
+-      timestamp: task.createdAt,
+-    }));
++          task_id: `application:${task.pluginId}:${task.id}`,
++          title: `${labels[task.status]}${task.status === 'queued' && task.queuePosition ? ` ${task.queuePosition}` : ''} · ${task.title}`,
++          content: task.detail,
++          status: (
++            {
++              awaiting_input: 'in_progress',
++              unknown: 'pending',
++              queued: 'pending',
++              running: 'in_progress',
++              cancelling: 'in_progress',
++              cancelled: 'cancelled',
++              completed: 'completed',
++              failed: 'cancelled',
++            } as const
++          )[task.status],
++          timestamp: task.createdAt,
++        },
++      ];
++    });
+ }
+diff --git a/jiuwenswarm/channels/web/frontend/src/applicationPlugins/types.ts b/jiuwenswarm/channels/web/frontend/src/applicationPlugins/types.ts
+index dbb9436ab..41b30e461 100644
+--- a/jiuwenswarm/channels/web/frontend/src/applicationPlugins/types.ts
++++ b/jiuwenswarm/channels/web/frontend/src/applicationPlugins/types.ts
+@@ -1,5 +1,5 @@
+ import type { ReactNode } from 'react';
+-import type { FileDownloadItem, ToolCall, ToolResult } from '../types';
++import type { FileDownloadItem, MediaItem, ToolCall, ToolResult } from '../types';
+ 
+ export type ApplicationPluginNavKey = `app:${string}`;
+ 
+@@ -29,6 +29,78 @@ export interface ApplicationPluginSettingsProps {
+   onManifestChanged: () => void;
+ }
+ 
++export type PluginTaskPanelKey = `plugin:${string}`;
++
++export interface ApplicationPluginBeforeTurnContext {
++  sessionId: string;
++  newSession?: boolean;
++  agentTemplateName?: string | null;
++  content?: string;
++  mediaItems?: MediaItem[];
++  ensureSession?: (initialTitle?: string) => Promise<string | null>;
++}
++
++export type ApplicationPluginBeforeTurnResult = { handled?: boolean } | void;
++
++export interface ApplicationPluginTaskComposerProps {
++  sessionId: string | null;
++  agentTemplateName?: string | null;
++  mode?: string;
++  ensureSession?: (initialTitle?: string) => Promise<string | null>;
++}
++
++export interface ApplicationPluginTaskAttachMenuItemProps extends ApplicationPluginTaskComposerProps {
++  closeMenu: () => void;
++  anchorRect?: DOMRect | null;
++  direction?: 'up' | 'down';
++}
++
++export interface ApplicationPluginPanelItem {
++  id: string;
++  title: string;
++  subtitle?: string;
++  badge?: string;
++  badgeTone?: 'default' | 'accent' | 'warn' | 'success';
++  meta?: string;
++  onClick?: () => void;
++}
++
++export interface ApplicationPluginTaskPanelTab {
++  key: PluginTaskPanelKey;
++  pluginId: string;
++  label: string;
++  icon?: ReactNode;
++  badge?: string | number;
++  badgeTone?: 'default' | 'accent' | 'warn' | 'success';
++  order?: number;
++  visible?: (sessionId: string | null) => boolean;
++  render: (ctx: { sessionId: string | null; params?: Record<string, unknown> }) => ReactNode;
++}
++
++export interface ApplicationPluginCollapsedSection {
++  key: `plugin-section:${string}`;
++  pluginId: string;
++  title: string;
++  icon?: ReactNode;
++  childCount?: number;
++  targetTabKey?: PluginTaskPanelKey;
++  order?: number;
++  visible?: (sessionId: string | null) => boolean;
++  render: (ctx: { sessionId: string | null; expandTo: (tabKey: string) => void }) => ReactNode;
++}
++
++export interface ApplicationPluginCardPayload {
++  pluginId: string;
++  cardType: string;
++  data: Record<string, unknown>;
++}
++
++export interface ApplicationPluginMessageCardProps {
++  card: ApplicationPluginCardPayload;
++  messageId: string;
++  sessionId: string | null;
++}
++
+ export interface ApplicationPluginTaskInputActionProps {
+   fallback: ReactNode;
+   eligible: boolean;
+diff --git a/jiuwenswarm/channels/web/frontend/src/components/ChatPanel/InputArea.tsx b/jiuwenswarm/channels/web/frontend/src/components/ChatPanel/InputArea.tsx
+index 8e51d1883..b033328e6 100644
+--- a/jiuwenswarm/channels/web/frontend/src/components/ChatPanel/InputArea.tsx
++++ b/jiuwenswarm/channels/web/frontend/src/components/ChatPanel/InputArea.tsx
+@@ -229,7 +229,12 @@ import { isImeCompositionKey } from './imeComposition';
+ import { useTaskAsr } from '../../features/taskAsr/useTaskAsr';
+ import { RecordingWaveform } from '../../features/taskAsr/RecordingWaveform';
+ import { useTaskAsrEnabled } from '../../features/taskAsr/featureFlag';
+-import { ApplicationPluginTaskInputActions } from '../../applicationPlugins/ApplicationPluginOutlet';
++import {
++  ApplicationPluginTaskAttachMenuItems,
++  ApplicationPluginTaskInputActions,
++  ApplicationPluginTaskInputChips,
++  ApplicationPluginTaskInputToolbar,
++} from '../../applicationPlugins/ApplicationPluginOutlet';
+ 
+ /** 输入栏下拉所需的最小技能数据结构（与 SkillPanel 中的 SkillItem 保持一致） */
+ type InputAreaSkillItem = {
+@@ -4413,6 +4418,12 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
+                 slashSkillsOnly={isTeamMode || composerSuggestion.kind === 'skill'}
+               />
+             )}
++            <ApplicationPluginTaskInputChips
++              sessionId={activeSessionId}
++              agentTemplateName={selectedAgentId}
++              mode={mode}
++              ensureSession={onEnsureSession}
++            />
+             <div
+               ref={inputRef}
+               contentEditable={!composerDisabled}
+@@ -4517,6 +4528,12 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
+                     <Plus className="chat-input-btn-icon" strokeWidth={1.8} />
+                   </button>
+                   {attachTooltipNode}
++                  <ApplicationPluginTaskInputToolbar
++                    sessionId={activeSessionId}
++                    agentTemplateName={selectedAgentId}
++                    mode={mode}
++                    ensureSession={onEnsureSession}
++                  />
+                   {uploadLimitsTooltipNode}
+                   {attachMenuOpen &&
+                     attachMenuAnchor &&
+@@ -4561,6 +4578,15 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
+                             <span className="chat-mode-select__label">{t('chat.addFile')}</span>
+                           </span>
+                         </button>
++                        <ApplicationPluginTaskAttachMenuItems
++                          sessionId={activeSessionId}
++                          agentTemplateName={selectedAgentId}
++                          mode={mode}
++                          ensureSession={onEnsureSession}
++                          closeMenu={() => setAttachMenuOpen(false)}
++                          anchorRect={attachMenuAnchor}
++                          direction={attachMenuDirection}
++                        />
+                         {!isDesignLanding && (
+                         <>
+                         <div className="chat-attach-menu-item-anchor">
+diff --git a/jiuwenswarm/channels/web/frontend/src/components/ChatPanel/MessageItem.tsx b/jiuwenswarm/channels/web/frontend/src/components/ChatPanel/MessageItem.tsx
+index f370dbb53..23969aaae 100644
+--- a/jiuwenswarm/channels/web/frontend/src/components/ChatPanel/MessageItem.tsx
++++ b/jiuwenswarm/channels/web/frontend/src/components/ChatPanel/MessageItem.tsx
+@@ -34,6 +34,10 @@ import { ToolCallDisplay } from './ToolCallDisplay';
+ import { MediaRenderer, stripUploadDocumentBlocks } from './MediaRenderer';
+ import { stripSwarmflowAdvisory } from '../../utils/swarmflowAdvisory';
+ import { A2UIMessageContent } from '../../features/a2ui/A2UIMessageContent';
++import {
++  ApplicationPluginMessageCard,
++  parseApplicationPluginMessageParts,
++} from '../../applicationPlugins/ApplicationPluginOutlet';
+ import { QaSummaryCard } from '../InteractionSlot/QaSummaryCard';
+ import { isQaSummaryContent } from '../InteractionSlot/qaSummary';
+ import { GoalCompletedCard } from '../GoalBar/GoalCompletedCard';
+@@ -1176,12 +1180,41 @@ export const MessageItem = memo(function MessageItem({
+                     </div>
+                   ) : null
+                 ) : (
+-                  <A2UIMessageContent
+-                    key={`${id}-final`}
+-                    content={content}
+-                    messageId={id}
+-                    disableInteraction={disableA2UIInteraction}
+-                  />
++                  (() => {
++                    const pluginParts = parseApplicationPluginMessageParts(content);
++                    if (!pluginParts) {
++                      return (
++                        <A2UIMessageContent
++                          key={`${id}-final`}
++                          content={content}
++                          messageId={id}
++                          disableInteraction={disableA2UIInteraction}
++                        />
++                      );
++                    }
++                    const currentSid = useChatStore.getState().activeSessionId;
++                    return (
++                      <div className="flex flex-col gap-3" data-testid="chat-panel-plugin-message-parts">
++                        {pluginParts.map((part, idx) =>
++                          part.kind === 'card' ? (
++                            <ApplicationPluginMessageCard
++                              key={`${id}-card-${idx}`}
++                              card={part.card}
++                              messageId={id}
++                              sessionId={currentSid}
++                            />
++                          ) : (
++                            <A2UIMessageContent
++                              key={`${id}-md-${idx}`}
++                              content={part.text}
++                              messageId={`${id}-${idx}`}
++                              disableInteraction={disableA2UIInteraction}
++                            />
++                          ),
++                        )}
++                      </div>
++                    );
++                  })()
+                 )}
+                 {!isUser && visibleMediaItems && (
+                   <MediaRenderer items={visibleMediaItems} align="start" />
+diff --git a/jiuwenswarm/channels/web/frontend/src/components/ChatPanel/index.tsx b/jiuwenswarm/channels/web/frontend/src/components/ChatPanel/index.tsx
+index 19be820cc..8d3bf1e9e 100644
+--- a/jiuwenswarm/channels/web/frontend/src/components/ChatPanel/index.tsx
++++ b/jiuwenswarm/channels/web/frontend/src/components/ChatPanel/index.tsx
+@@ -89,7 +89,11 @@ import {
+   type LocalFilePick,
+ } from '../../features/workspace/localFilePicker';
+ import { useDesktopLocalFilePickerReady, useWelcomeBubblePosition } from '../../hooks';
+-import { flushApplicationConversationHistory } from '../../applicationPlugins/ApplicationPluginOutlet';
++import {
++  applicationPluginBeforeTurn,
++  flushApplicationConversationHistory,
++} from '../../applicationPlugins/ApplicationPluginOutlet';
++import { registerHostPromptSubmitter } from '../../applicationPlugins/taskPanelRegistry';
+ import { toast } from '../ui/Toast/toastStore';
+ import { useOrganizationConversationKey } from '../../features/teamOrganization/conversation';
+ import { useOrganizationProcessing } from '../../features/teamOrganization/processing';
+@@ -2042,7 +2046,20 @@ export const ChatPanel = React.memo(function ChatPanel({
+       // Capture submission provenance before awaiting the history flush.
+       const nextInput = queued ? null : takeNextInputSubmission(content);
+       try {
+-        if (activeSessionId) await flushApplicationConversationHistory(activeSessionId);
++        if (activeSessionId) {
++          await flushApplicationConversationHistory(activeSessionId);
++          const beforeTurnResult = await applicationPluginBeforeTurn({
++            sessionId: activeSessionId,
++            newSession: activeSessionId === NEW_CONVERSATION_ID,
++            content,
++            mediaItems,
++            ensureSession: onEnsureSession,
++          });
++          if (beforeTurnResult.handled) {
++            nextInput?.settle(true);
++            return;
++          }
++        }
+       } catch (error) {
+         nextInput?.settle(false);
+         toast.open({ content: error instanceof Error ? error.message : t('network.requestFailed'), variant: 'error' });
+@@ -2072,11 +2089,17 @@ export const ChatPanel = React.memo(function ChatPanel({
+         console.error('topic_starters direct-input lineage was not recorded:', error);
+       });
+     },
+-    [activeSessionId, ensureTopicStarterExposureAcknowledged, onSendMessage, sendTopicStarterEvent, takeNextInputSubmission, t],
++    [activeSessionId, ensureTopicStarterExposureAcknowledged, onEnsureSession, onSendMessage, sendTopicStarterEvent, takeNextInputSubmission, t],
+   );
+ 
+   const handleEmptyComposerTab = useCallback(() => acceptNextInputSuggestion('tab'), [acceptNextInputSuggestion]);
+ 
++  useEffect(() => {
++    return registerHostPromptSubmitter(async (text) => {
++      await handleSendMessage(text);
++    });
++  }, [handleSendMessage]);
++
+   // 当发送消息时强制滚动到底部
+   useEffect(() => {
+     if (isSending) {
+diff --git a/jiuwenswarm/channels/web/frontend/src/components/ToolPanel/index.tsx b/jiuwenswarm/channels/web/frontend/src/components/ToolPanel/index.tsx
+index 16ac36f3c..64262db9d 100644
+--- a/jiuwenswarm/channels/web/frontend/src/components/ToolPanel/index.tsx
++++ b/jiuwenswarm/channels/web/frontend/src/components/ToolPanel/index.tsx
+@@ -49,12 +49,13 @@ import { useDesktopBrowserHeadless } from '../../features/desktopBrowserDisplay'
+ import { closeDesktopBrowserTab, openFileInDesktopBrowser, useDesktopBrowserTabFlags } from '../../features/desktopBrowserFile';
+ import { SubagentExpandedPanel } from '../subagent/SubagentExpandedPanel';
+ import { useSubagentStore, selectSubagents } from '../../stores/subagentStore';
+-import { useMinWidth } from '../../hooks/useResponsive';
++import { useMaxWidth } from '../../hooks/useResponsive';
+ import { DesktopBrowserPane } from '../DesktopBrowserPane';
+ import './ToolPanel.css';
+ import { SessionAssetList } from '../../features/sessionAssets/SessionAssetList';
+ import { selectSessionAssets, useSessionAssetsStore } from '../../features/sessionAssets/sessionAssets';
+ import { applicationTasksToTeamTasks, EMPTY_APPLICATION_TASKS, useApplicationTaskStore } from '../../applicationPlugins/taskProgressStore';
++import { useApplicationTaskPanelStore } from '../../applicationPlugins/taskPanelRegistry';
+ 
+ /** 规划/性能模式下把 TodoItem 降级映射为 TeamTask，复用 TaskPlanningPanel 紧凑态样式 */
+ function todoItemToTeamTask(todo: TodoItem): TeamTask {
+@@ -316,10 +317,26 @@ export function ToolPanel({
+     ) : undefined;
+   const todoTeamTasks = useMemo(() => todos.map(todoItemToTeamTask), [todos]);
+   const applicationTasks = useApplicationTaskStore((s) => s.sessions[activeSessionId ?? ''] ?? EMPTY_APPLICATION_TASKS);
++  const pluginCollapsedSections = useApplicationTaskPanelStore((s) => s.sections);
++  const pluginSessionArtifactsByPlugin = useApplicationTaskPanelStore(
++    (s) => s.sessionArtifacts[activeSessionId ?? 'new'],
++  );
++  const pluginSessionReferencesByPlugin = useApplicationTaskPanelStore(
++    (s) => s.sessionReferences[activeSessionId ?? 'new'],
++  );
++  const pluginArtifacts = useMemo(
++    () => (pluginSessionArtifactsByPlugin ? Object.values(pluginSessionArtifactsByPlugin).flat() : []),
++    [pluginSessionArtifactsByPlugin],
++  );
++  const pluginReferences = useMemo(
++    () => (pluginSessionReferencesByPlugin ? Object.values(pluginSessionReferencesByPlugin).flat() : []),
++    [pluginSessionReferencesByPlugin],
++  );
+   const applicationPlanningTasks = useMemo(
+     () => applicationTasksToTeamTasks(applicationTasks, {
+       queued: t('chat.applicationTasks.queued'),
+       running: t('chat.applicationTasks.running'),
++      awaiting_input: t('chat.applicationTasks.awaiting_input'),
+       completed: t('chat.applicationTasks.completed'),
+       failed: t('chat.applicationTasks.failed'),
+       unknown: t('chat.applicationTasks.unknown'),
+@@ -342,7 +359,7 @@ export function ToolPanel({
+   const loadingTeamHistorySessionRef = useRef<string | null>(null);
+   const floatingPanelRef = useRef<HTMLDivElement>(null);
+ 
+-  const isUltraWide = useMinWidth('ultraWide');
++  const isDockedFloatingPanel = !useMaxWidth('toolPanelAutoHide');
+   const isElectron = Boolean(window.jiuwenDesktop?.isElectron);
+   const hasBrowserAgentActivity = useBrowserAgentActivity(resolvedSessionId);
+   const desktopBrowserTabFlags = useDesktopBrowserTabFlags(resolvedSessionId);
+@@ -357,7 +374,7 @@ export function ToolPanel({
+   };
+ 
+   useEffect(() => {
+-    if (!onCloseFloating || isUltraWide) return;
++    if (!onCloseFloating || isDockedFloatingPanel) return;
+     const handler = (e: MouseEvent) => {
+       const target = e.target;
+       if (target instanceof Element && target.closest('[data-team-area-toggle]')) return;
+@@ -373,7 +390,7 @@ export function ToolPanel({
+       window.clearTimeout(timer);
+       document.removeEventListener('mousedown', handler);
+     };
+-  }, [onCloseFloating, isUltraWide]);
++  }, [onCloseFloating, isDockedFloatingPanel]);
+ 
+   useEffect(() => {
+     if (mode !== 'team' || !isConnected || !sessionId || !(sessionId.startsWith('sess_') || sessionId.startsWith('web_'))) {
+@@ -841,67 +858,196 @@ export function ToolPanel({
+     {
+       key: 'artifacts',
+       testId: 'tool-panel-artifacts-pane',
+-      render: () => (
+-        <CollapsibleSection
+-          title={t('artifacts.tab')}
+-          icon={<img src={artifactsIcon} width={16} height={16} aria-hidden="true" />}
+-          childCount={artifactsCount}
+-          maxCollapsedCount={4}
+-          onExpand={() => expandTo('artifacts')}
+-          onExpandAll={() => setArtifactsExpanded(true)}
+-          onCollapseAll={() => setArtifactsExpanded(false)}
+-          expanded={artifactsExpanded}
+-          dataTestId="tool-panel-artifacts"
+-          defaultCollapsed
+-          autoExpandOnContent
+-        >
+-          <CompactTaskList
+-            tasks={artifactTasks}
+-            members={[]}
+-            hideAssignee
++      render: () => {
++        const totalArtifactsCount = artifactsCount + pluginArtifacts.length;
++        return (
++          <CollapsibleSection
++            title={t('artifacts.tab')}
++            icon={<img src={artifactsIcon} width={16} height={16} aria-hidden="true" />}
++            childCount={totalArtifactsCount}
+             maxCollapsedCount={4}
+-            expanded={artifactsExpanded}
+-            emptyText={t('artifacts.empty')}
+-            emptyIllustration={emptyArtifactsIcon}
+-            renderStatusIcon={task => <FileIcon fileName={task.title ?? ''} size={16} className="shrink-0" />}
+-            onTaskClick={taskId => {
+-              const artifact = sessionArtifacts.find(item => item.id === taskId);
+-              if (artifact && openFileInDesktopBrowser({ name: artifact.name, download_url: artifact.downloadUrl })) return;
+-              expandTo('artifacts');
+-              if (isTeam) {
+-                setTeamAreaSelectedArtifactId(taskId);
+-              } else {
+-                setSingleAgentPanelSelectedArtifactId(taskId);
++            onExpand={() => {
++              if (artifactsCount === 0 && pluginArtifacts[0]?.onClick) {
++                pluginArtifacts[0].onClick();
++                return;
+               }
++              expandTo('artifacts');
+             }}
+-          />
+-        </CollapsibleSection>
+-      ),
++            onExpandAll={() => setArtifactsExpanded(true)}
++            onCollapseAll={() => setArtifactsExpanded(false)}
++            expanded={artifactsExpanded}
++            dataTestId="tool-panel-artifacts"
++            defaultCollapsed
++            autoExpandOnContent
++          >
++            {pluginArtifacts.length > 0 && (
++              <div className="flex flex-col gap-1.5 mb-1.5" data-testid="tool-panel-plugin-artifacts-list">
++                {pluginArtifacts.map(item => (
++                  <button
++                    key={item.id}
++                    type="button"
++                    data-testid="tool-panel-plugin-artifact-item"
++                    data-variant={item.id}
++                    onClick={item.onClick}
++                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--color-surface-hover)] transition-colors cursor-pointer"
++                  >
++                    {item.badge && (
++                      <span
++                        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[10px] font-bold"
++                        style={{
++                          background:
++                            item.badgeTone === 'warn'
++                              ? 'var(--color-feedback-warning-subtle)'
++                              : item.badgeTone === 'success'
++                                ? 'var(--color-feedback-success-subtle)'
++                                : 'var(--color-action-primary-subtle)',
++                          color:
++                            item.badgeTone === 'warn'
++                              ? 'var(--color-feedback-warning)'
++                              : item.badgeTone === 'success'
++                                ? 'var(--color-feedback-success-text)'
++                                : 'var(--color-tag-info-text)',
++                        }}
++                      >
++                        {item.badge}
++                      </span>
++                    )}
++                    <div className="min-w-0 flex-1">
++                      <div className="truncate text-xs font-medium text-text-strong">{item.title}</div>
++                      {item.subtitle && <div className="truncate text-[11px] text-text-muted">{item.subtitle}</div>}
++                    </div>
++                    {item.meta && <span className="shrink-0 text-[11px] text-text-muted">{item.meta}</span>}
++                  </button>
++                ))}
++              </div>
++            )}
++            {(artifactTasks.length > 0 || pluginArtifacts.length === 0) && (
++              <CompactTaskList
++                tasks={artifactTasks}
++                members={[]}
++                hideAssignee
++                maxCollapsedCount={4}
++                expanded={artifactsExpanded}
++                emptyText={t('artifacts.empty')}
++                emptyIllustration={emptyArtifactsIcon}
++                renderStatusIcon={task => <FileIcon fileName={task.title ?? ''} size={16} className="shrink-0" />}
++                onTaskClick={taskId => {
++                  const artifact = sessionArtifacts.find(item => item.id === taskId);
++                  if (artifact && openFileInDesktopBrowser({ name: artifact.name, download_url: artifact.downloadUrl })) return;
++                  expandTo('artifacts');
++                  if (isTeam) {
++                    setTeamAreaSelectedArtifactId(taskId);
++                  } else {
++                    setSingleAgentPanelSelectedArtifactId(taskId);
++                  }
++                }}
++              />
++            )}
++          </CollapsibleSection>
++        );
++      },
+     },
+     {
+       key: 'references',
+       testId: 'tool-panel-references-pane',
+-      render: () => (
+-        <CollapsibleSection
+-          title={t('references.tab')}
+-          icon={<img src={artifactsIcon} width={16} height={16} aria-hidden="true" />}
+-          childCount={skillTasks.length}
+-          showExpandButton={false}
+-          dataTestId="tool-panel-references"
+-          defaultCollapsed
+-          autoExpandOnContent
+-        >
+-          <CompactTaskList
+-            tasks={skillTasks}
+-            members={[]}
+-            hideAssignee
+-            emptyText={t('references.empty')}
+-            emptyIllustration={emptyReferencesIcon}
+-            renderStatusIcon={() => <img src={skillIcon} width={16} height={16} aria-hidden="true" className="shrink-0" />}
+-          />
+-        </CollapsibleSection>
+-      ),
++      render: () => {
++        const totalReferencesCount = skillTasks.length + pluginReferences.length;
++        return (
++          <CollapsibleSection
++            title={t('references.tab')}
++            icon={<img src={artifactsIcon} width={16} height={16} aria-hidden="true" />}
++            childCount={totalReferencesCount}
++            showExpandButton={false}
++            dataTestId="tool-panel-references"
++            defaultCollapsed
++            autoExpandOnContent
++          >
++            {pluginReferences.length > 0 && (
++              <div className="flex flex-col gap-1.5 mb-1.5" data-testid="tool-panel-plugin-references-list">
++                {pluginReferences.map(item => (
++                  <button
++                    key={item.id}
++                    type="button"
++                    data-testid="tool-panel-plugin-reference-item"
++                    data-variant={item.id}
++                    onClick={item.onClick}
++                    className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
++                      item.onClick ? 'hover:bg-[var(--color-surface-hover)] cursor-pointer' : 'cursor-default'
++                    }`}
++                  >
++                    {item.badge && (
++                      <span
++                        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[10px] font-bold"
++                        style={{
++                          background:
++                            item.badgeTone === 'warn'
++                              ? 'var(--color-feedback-warning-subtle)'
++                              : item.badgeTone === 'success'
++                                ? 'var(--color-feedback-success-subtle)'
++                                : item.badgeTone === 'default'
++                                  ? 'var(--color-surface-muted)'
++                                  : 'var(--color-action-primary-subtle)',
++                          color:
++                            item.badgeTone === 'warn'
++                              ? 'var(--color-feedback-warning)'
++                              : item.badgeTone === 'success'
++                                ? 'var(--color-feedback-success-text)'
++                                : item.badgeTone === 'default'
++                                  ? 'var(--color-text-secondary)'
++                                  : 'var(--color-tag-info-text)',
++                        }}
++                      >
++                        {item.badge}
++                      </span>
++                    )}
++                    <div className="min-w-0 flex-1">
++                      <div className="truncate text-xs font-medium text-text-strong">{item.title}</div>
++                      {item.subtitle && <div className="truncate text-[11px] text-text-muted">{item.subtitle}</div>}
++                    </div>
++                    {item.meta && <span className="shrink-0 text-[11px] text-text-muted">{item.meta}</span>}
++                  </button>
++                ))}
++              </div>
++            )}
++            {(skillTasks.length > 0 || pluginReferences.length === 0) && (
++              <CompactTaskList
++                tasks={skillTasks}
++                members={[]}
++                hideAssignee
++                emptyText={t('references.empty')}
++                emptyIllustration={emptyReferencesIcon}
++                renderStatusIcon={() => <img src={skillIcon} width={16} height={16} aria-hidden="true" className="shrink-0" />}
++              />
++            )}
++          </CollapsibleSection>
++        );
++      },
+     },
++    ...pluginCollapsedSections
++      .filter((section) => !section.visible || section.visible(activeSessionId ?? null))
++      .map((section) => ({
++        key: section.key,
++        testId: `tool-panel-plugin-section-${section.pluginId}`,
++        render: () => (
++          <CollapsibleSection
++            title={section.title}
++            icon={section.icon}
++            childCount={section.childCount}
++            showExpandButton={Boolean(section.targetTabKey)}
++            onExpand={
++              section.targetTabKey
++                ? () => expandTo(section.targetTabKey as TabType | SingleAgentToolTab)
++                : undefined
++            }
++            dataTestId={`tool-panel-plugin-${section.pluginId}`}
++          >
++            {section.render({
++              sessionId: activeSessionId ?? null,
++              expandTo: (tabKey: string) => expandTo(tabKey as TabType | SingleAgentToolTab),
++            })}
++          </CollapsibleSection>
++        ),
++      })),
+   ].filter(Boolean) as {
+     key: string;
+     testId: string;
+diff --git a/jiuwenswarm/channels/web/frontend/src/components/teamArea/CompactTaskList.tsx b/jiuwenswarm/channels/web/frontend/src/components/teamArea/CompactTaskList.tsx
+index e27b0ffda..31ae6d9ad 100644
+--- a/jiuwenswarm/channels/web/frontend/src/components/teamArea/CompactTaskList.tsx
++++ b/jiuwenswarm/channels/web/frontend/src/components/teamArea/CompactTaskList.tsx
+@@ -90,8 +90,25 @@ export function CompactTaskList({
+         const columnKey = getTaskColumnKey(task);
+         // 镜像的 workflow phase 任务无 assignee：按 run 的 phase agents 渲染色块头像栈。
+         const workers = task.workflow_run_id ? workflowPhaseWorkers(task, workflowRuns ?? []) : [];
++        const isAwaitingInput = task.task_id.includes(':awaiting:');
+         const statusIcon = renderStatusIcon ? (
+           renderStatusIcon(task)
++        ) : columnKey === 'running' && isAwaitingInput ? (
++          <span
++            className="flex h-4 w-4 shrink-0 items-center justify-center overflow-hidden"
++            data-testid="team-area-task-planning-task-status-icon"
++            data-variant="awaiting-input"
++          >
++            <span
++              className="flex h-3.5 w-3.5 items-center justify-center rounded-full border-2"
++              style={{ borderColor: 'var(--color-feedback-warning)' }}
++            >
++              <span
++                className="h-1.5 w-1.5 rounded-full"
++                style={{ backgroundColor: 'var(--color-feedback-warning)' }}
++              />
++            </span>
++          </span>
+         ) : columnKey === 'running' ? (
+           <span
+             className="flex h-4 w-4 shrink-0 items-center justify-center overflow-hidden"
+diff --git a/jiuwenswarm/channels/web/frontend/src/components/teamArea/ExpandedPanel.tsx b/jiuwenswarm/channels/web/frontend/src/components/teamArea/ExpandedPanel.tsx
+index e8e74161c..5ba4a99f1 100644
+--- a/jiuwenswarm/channels/web/frontend/src/components/teamArea/ExpandedPanel.tsx
++++ b/jiuwenswarm/channels/web/frontend/src/components/teamArea/ExpandedPanel.tsx
+@@ -8,6 +8,7 @@ import { useTeamOrganizationUiEnabled } from '../../features/teamOrganization/fe
+ import { useSessionStore, useChatStore } from '../../stores';
+ import { useTranslation } from 'react-i18next';
+ import { Building2 } from 'lucide-react';
++import { useApplicationTaskPanelStore } from '../../applicationPlugins/taskPanelRegistry';
+ 
+ export interface ExpandedPanelProps {
+   activeTab: string;
+@@ -77,10 +78,37 @@ export function ExpandedPanel({
+     }
+   }, [shouldFullscreen, onCollapse, toggleFullscreen]);
+ 
+-  const resolvedTab = activeTab === 'organization' && showOrganization ? 'organization' :
+-    resolveActiveTab(activeTab === 'organization' ? 'planning' : activeTab, artifactsCount, reviewPanel);
++  const pluginTabs = useApplicationTaskPanelStore((state) => state.tabs);
++  const pluginTabParams = useApplicationTaskPanelStore((state) => state.tabParams);
++  const visiblePluginTabs = pluginTabs.filter(
++    (tab) => !tab.visible || tab.visible(activeSessionId ?? null),
++  );
++  const matchedPluginTab = visiblePluginTabs.find((tab) => tab.key === activeTab);
++
++  const resolvedTab =
++    matchedPluginTab
++      ? matchedPluginTab.key
++      : activeTab === 'organization' && showOrganization
++        ? 'organization'
++        : resolveActiveTab(
++            activeTab === 'organization' || activeTab.startsWith('plugin:') ? 'planning' : activeTab,
++            artifactsCount,
++            reviewPanel,
++          );
+ 
+-  const tabs = useExpandedPanelTabs({ middleTab, showMiddleTab, artifactsCount, reviewPanel, showBrowserTab });
++  const baseTabs = useExpandedPanelTabs({ middleTab, showMiddleTab, artifactsCount, reviewPanel, showBrowserTab });
++  const insertIndex = showMiddleTab ? 2 : 1;
++  const tabs = [
++    ...baseTabs.slice(0, insertIndex),
++    ...visiblePluginTabs.map((tab) => ({
++      key: tab.key,
++      label: tab.label,
++      icon: tab.icon,
++      badge: tab.badge,
++      badgeTone: tab.badgeTone,
++    })),
++    ...baseTabs.slice(insertIndex),
++  ];
+   if (showOrganization) tabs.push({
+     key: 'organization',
+     label: t('team.org.tab'),
+@@ -111,7 +139,18 @@ export function ExpandedPanel({
+         role="tabpanel"
+         aria-labelledby={`${tabPanelId}-${resolvedTab}`}
+       >
+-        {resolvedTab === 'organization' && showOrganization ? <OrgInfoPanel /> : resolvedTab === middleTab.key ? (
++        {matchedPluginTab && resolvedTab === matchedPluginTab.key ? (
++          <div
++            data-testid={`${testIdPrefix}-plugin-pane`}
++            data-variant={matchedPluginTab.key}
++            className="flex min-w-0 flex-1 overflow-hidden"
++          >
++            {matchedPluginTab.render({
++              sessionId: activeSessionId ?? null,
++              params: pluginTabParams[matchedPluginTab.key],
++            })}
++          </div>
++        ) : resolvedTab === 'organization' && showOrganization ? <OrgInfoPanel /> : resolvedTab === middleTab.key ? (
+           renderMiddleTabContent()
+         ) : resolvedTab === 'artifacts' ? (
+           <ArtifactExpandedPanel
+diff --git a/jiuwenswarm/channels/web/frontend/src/components/teamArea/ExpandedPanelTabs.tsx b/jiuwenswarm/channels/web/frontend/src/components/teamArea/ExpandedPanelTabs.tsx
+index baebae2d9..9f6ac9dfe 100644
+--- a/jiuwenswarm/channels/web/frontend/src/components/teamArea/ExpandedPanelTabs.tsx
++++ b/jiuwenswarm/channels/web/frontend/src/components/teamArea/ExpandedPanelTabs.tsx
+@@ -16,6 +16,8 @@ export interface PanelTabItem {
+   label: string;
+   icon?: ReactNode;
+   count?: string | number;
++  badge?: string | number;
++  badgeTone?: 'default' | 'accent' | 'warn' | 'success';
+   /** 页签文字右侧渲染关闭按钮（当前仅 browser 页签使用） */
+   closable?: boolean;
+ }
+@@ -131,6 +133,21 @@ export function ExpandedPanelTabs({
+               {tab.icon}
+               {tab.label}
+               {countSuffix}
++              {tab.badge !== undefined && tab.badge !== '' && (
++                <span
++                  data-testid={`${testIdPrefix}-tab-badge`}
++                  data-variant={tab.badgeTone ?? 'default'}
++                  className={
++                    tab.badgeTone === 'warn'
++                      ? 'ml-1 inline-flex items-center rounded-full px-1.5 py-0.5 text-[11px] font-medium bg-[var(--color-warn-subtle,var(--color-secondary))] text-warn'
++                      : tab.badgeTone === 'accent'
++                        ? 'ml-1 inline-flex items-center rounded-full px-1.5 py-0.5 text-[11px] font-medium bg-accent-subtle text-accent'
++                        : 'ml-1 inline-flex items-center rounded-full px-1.5 py-0.5 text-[11px] font-medium bg-secondary text-text-muted'
++                  }
++                >
++                  {tab.badge}
++                </span>
++              )}
+               {tab.closable && onTabClose && (
+                 <span
+                   data-variant={tab.key}
+diff --git a/jiuwenswarm/channels/web/frontend/src/components/teamArea/shared.tsx b/jiuwenswarm/channels/web/frontend/src/components/teamArea/shared.tsx
+index c1f6027f2..f974c5270 100644
+--- a/jiuwenswarm/channels/web/frontend/src/components/teamArea/shared.tsx
++++ b/jiuwenswarm/channels/web/frontend/src/components/teamArea/shared.tsx
+@@ -113,7 +113,14 @@ export type TeamAreaProps = BaseTeamAreaProps &
+     }
+   );
+ 
+-export type TabType = 'planning' | 'team' | 'organization' | 'artifacts' | 'review' | 'browser';
++export type TabType =
++  | 'planning'
++  | 'team'
++  | 'organization'
++  | 'artifacts'
++  | 'review'
++  | 'browser'
++  | `plugin:${string}`;
+ export type TeamDetailTab = 'members' | 'group';
+ export type TaskStatus = 'pending' | 'in_progress' | 'completed' | 'cancelled' | 'error';
+ export type TaskColumnKey = 'waiting' | 'running' | 'completed' | 'cancelled';
+diff --git a/jiuwenswarm/channels/web/frontend/src/features/singleAgentPanelState.ts b/jiuwenswarm/channels/web/frontend/src/features/singleAgentPanelState.ts
+index da4483809..4b584e978 100644
+--- a/jiuwenswarm/channels/web/frontend/src/features/singleAgentPanelState.ts
++++ b/jiuwenswarm/channels/web/frontend/src/features/singleAgentPanelState.ts
+@@ -1,6 +1,12 @@
+ import { useCallback, useEffect, useState } from 'react';
+ 
+-export type SingleAgentToolTab = 'planning' | 'subagents' | 'artifacts' | 'review' | 'browser';
++export type SingleAgentToolTab =
++  | 'planning'
++  | 'subagents'
++  | 'artifacts'
++  | 'review'
++  | 'browser'
++  | `plugin:${string}`;
+ 
+ export interface SingleAgentPanelState {
+   expanded: boolean;
+@@ -34,7 +40,14 @@ function normalizeState(value: unknown): SingleAgentPanelState {
+   return {
+     expanded: typeof raw.expanded === 'boolean' ? raw.expanded : false,
+     activeTab:
+-      activeTab === 'planning' || activeTab === 'subagents' || activeTab === 'artifacts' || activeTab === 'review' || activeTab === 'browser' ? activeTab : DEFAULT_STATE.activeTab,
++      activeTab === 'planning' ||
++      activeTab === 'subagents' ||
++      activeTab === 'artifacts' ||
++      activeTab === 'review' ||
++      activeTab === 'browser' ||
++      (typeof activeTab === 'string' && activeTab.startsWith('plugin:'))
++        ? (activeTab as SingleAgentToolTab)
++        : DEFAULT_STATE.activeTab,
+     ...(typeof raw.selectedArtifactId === 'string' && raw.selectedArtifactId.trim() ? { selectedArtifactId: raw.selectedArtifactId } : {}),
+     ...(typeof raw.selectedSubagentId === 'string' && raw.selectedSubagentId.trim() ? { selectedSubagentId: raw.selectedSubagentId } : {}),
+   };
+diff --git a/jiuwenswarm/channels/web/frontend/src/features/teamPanelStateNormalize.ts b/jiuwenswarm/channels/web/frontend/src/features/teamPanelStateNormalize.ts
+index b734dbc8a..562fe457a 100644
+--- a/jiuwenswarm/channels/web/frontend/src/features/teamPanelStateNormalize.ts
++++ b/jiuwenswarm/channels/web/frontend/src/features/teamPanelStateNormalize.ts
+@@ -1,4 +1,11 @@
+-export type TeamPanelActiveTab = 'planning' | 'team' | 'organization' | 'artifacts' | 'review' | 'browser';
++export type TeamPanelActiveTab =
++  | 'planning'
++  | 'team'
++  | 'organization'
++  | 'artifacts'
++  | 'review'
++  | 'browser'
++  | `plugin:${string}`;
+ export type TeamPanelDetailTab = 'members' | 'group';
+ 
+ export interface TeamPanelState {
+@@ -33,7 +40,8 @@ export function normalizeTeamPanelState(value: unknown): TeamPanelState {
+ 
+   const raw = value as Record<string, unknown>;
+   const activeTab =
+-    typeof raw.activeTab === 'string' && VALID_ACTIVE_TABS.has(raw.activeTab as TeamPanelActiveTab)
++    typeof raw.activeTab === 'string' &&
++    (VALID_ACTIVE_TABS.has(raw.activeTab as TeamPanelActiveTab) || raw.activeTab.startsWith('plugin:'))
+       ? (raw.activeTab as TeamPanelActiveTab)
+       : DEFAULT_TEAM_PANEL_STATE.activeTab;
+   const activeDetailTab =
+diff --git a/jiuwenswarm/channels/web/frontend/src/i18n/locales/en.json b/jiuwenswarm/channels/web/frontend/src/i18n/locales/en.json
+index 182830cfe..4649ceeac 100644
+--- a/jiuwenswarm/channels/web/frontend/src/i18n/locales/en.json
++++ b/jiuwenswarm/channels/web/frontend/src/i18n/locales/en.json
+@@ -2174,6 +2174,7 @@
+       },
+       "queued": "Queued",
+       "running": "Running",
++      "awaiting_input": "Awaiting confirmation",
+       "completed": "Completed",
+       "failed": "Failed"
+     },
+diff --git a/jiuwenswarm/channels/web/frontend/src/i18n/locales/zh.json b/jiuwenswarm/channels/web/frontend/src/i18n/locales/zh.json
+index c1e038507..72b78e40f 100644
+--- a/jiuwenswarm/channels/web/frontend/src/i18n/locales/zh.json
++++ b/jiuwenswarm/channels/web/frontend/src/i18n/locales/zh.json
+@@ -2174,6 +2174,7 @@
+       },
+       "queued": "排队中",
+       "running": "执行中",
++      "awaiting_input": "等你确认",
+       "completed": "已完成",
+       "failed": "失败"
+     },
+diff --git a/jiuwenswarm/channels/web/frontend/src/index.css b/jiuwenswarm/channels/web/frontend/src/index.css
+index e83b35660..496f5b636 100644
+--- a/jiuwenswarm/channels/web/frontend/src/index.css
++++ b/jiuwenswarm/channels/web/frontend/src/index.css
+@@ -1433,19 +1433,19 @@ body.workspace-resize-active iframe {
+     justify-content: center;
+   }
+ 
+-  @media (min-width: 1600px) {
++  @media (min-width: 1281px) {
+     .chat-panel-shell--team-floating .chat-scroll:not(:has(.chat-content--welcome)) {
+-      padding-right: 364px;
++      padding-right: 372px;
+     }
+ 
+     .chat-panel-shell--team-floating .chat-compose {
+-      width: calc(816px + 364px);
+-      padding-right: 364px;
++      width: min(calc(816px + 372px), calc(100% - 24px));
++      padding-right: 372px;
+     }
+ 
+     .chat-panel-shell--team-floating .chat-ai-disclaimer {
+-      width: calc(816px + 364px);
+-      padding-right: 364px;
++      width: min(calc(816px + 372px), calc(100% - 24px));
++      padding-right: 372px;
+     }
+   }
+ 
+diff --git a/jiuwenswarm/channels/web/frontend/src/multi-session/sidebar/ConversationSidebar.tsx b/jiuwenswarm/channels/web/frontend/src/multi-session/sidebar/ConversationSidebar.tsx
+index a2489cd2c..002bdf823 100644
+--- a/jiuwenswarm/channels/web/frontend/src/multi-session/sidebar/ConversationSidebar.tsx
++++ b/jiuwenswarm/channels/web/frontend/src/multi-session/sidebar/ConversationSidebar.tsx
+@@ -43,6 +43,7 @@ import CronIcon from '../../assets/定时任务.svg?react';
+ import FolderFoldIcon from '../../assets/work-mode/folder-fold.svg?react';
+ import FolderIcon from '../../assets/work-mode/folder.svg?react';
+ import { LoadingSpinner } from '../../components/ui/LoadingSpinner/LoadingSpinner';
++import { EMPTY_APPLICATION_TASKS, useApplicationTaskStore } from '../../applicationPlugins/taskProgressStore';
+ import NewTaskIcon from '../../assets/work-mode/new-task.svg?react';
+ import PinIcon from '../../assets/work-mode/pin.svg?react';
+ import PlusIcon from '../../assets/work-mode/plus.svg?react';
+@@ -221,7 +222,12 @@ function ConversationListItem({
+     },
+   };
+   const errorMessage = runtime?.error || runtime?.executionError || null;
+-  const indicator = getSessionIndicator(runtime, unread, session.is_processing === true, Boolean(errorMessage));
++  const sessionPluginTasks = useApplicationTaskStore(
++    (state) => state.sessions[session.session_id] ?? EMPTY_APPLICATION_TASKS,
++  );
++  const pluginAwaitingInput = sessionPluginTasks.some((task) => task.status === 'awaiting_input');
++  const rawIndicator = getSessionIndicator(runtime, unread, session.is_processing === true, Boolean(errorMessage));
++  const indicator = pluginAwaitingInput ? 'waiting' : rawIndicator;
+ 
+   let status: React.ReactNode;
+   if (indicator === 'waiting') {
+diff --git a/jiuwenswarm/channels/web/frontend/src/styles/breakpoints.ts b/jiuwenswarm/channels/web/frontend/src/styles/breakpoints.ts
+index 4302fefbc..85cdd170c 100644
+--- a/jiuwenswarm/channels/web/frontend/src/styles/breakpoints.ts
++++ b/jiuwenswarm/channels/web/frontend/src/styles/breakpoints.ts
+@@ -18,11 +18,12 @@ export const SIDEBAR_WIDTH = 240;
+ export const SIDEBAR_WIDTH_WIDE = 296;
+ export const CHAT_MIN_WIDTH = 512;
+ export const TOOL_PANEL_MIN_WIDTH = 512;
++export const TOOL_PANEL_COMFORTABLE_WIDTH = 680;
+ export const DIVIDER_WIDTH = 4;
+ export const ICON_RAIL_WIDTH = 72;
+ 
+ export const panelThresholds = {
+-  fitBoth: (sidebarWidth: number) => ICON_RAIL_WIDTH + sidebarWidth + CHAT_MIN_WIDTH + DIVIDER_WIDTH + TOOL_PANEL_MIN_WIDTH,
++  fitBoth: (sidebarWidth: number) => ICON_RAIL_WIDTH + sidebarWidth + CHAT_MIN_WIDTH + DIVIDER_WIDTH + TOOL_PANEL_COMFORTABLE_WIDTH,
+   fitToolPanelOnly: ICON_RAIL_WIDTH + CHAT_MIN_WIDTH + DIVIDER_WIDTH + TOOL_PANEL_MIN_WIDTH,
+ } as const;
+ 

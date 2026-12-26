@@ -1,0 +1,11 @@
+id: modeling-studio
+name: Modeling Studio
+version: 1.0.0
+description: Business ontology and compute modeling workbench embedded inside the native WorkSwarm Task Page
+author: JiuwenSwarm
+min_jiuwenswarm_version: "0.2.5"
+package_type: application
+requires_transport: false
+dependencies: {}
+permissions:
+  - agent_tools

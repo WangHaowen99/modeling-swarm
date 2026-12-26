@@ -1,0 +1,121 @@
+{
+  "package_type": "agent_template",
+  "name": "leader",
+  "display_name": {
+    "zh": "建模主协调者",
+    "en": "Modeling Lead"
+  },
+  "description": "统筹数据探查员、规程深读员、模型架构师、复核评审员、计算工程师与结果验真员，按 Stage 0→1→2→3→5 推进真实资料建模。",
+  "persona": {
+    "dir": "persona"
+  },
+  "tools": [
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "IngestModelingSourcesTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "RouteModelingCorpusTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "MapExtractModelingChunksTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "GetModelingStatusTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "ReadModelingChunkTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "ReadModelingSourceLineTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "QueryModelingSnapshotTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "SubmitModelingBlueprintTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "ConfirmModelingBlueprintTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "BatchGenerateModelingArtifactsTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "ExtractABoxInstancesTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "PlanComputeModulesTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "GenerateComputeUnitTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "WriteModelingArtifactTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "RunModelingVerifyTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "EnterModelingSelfHealTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "BatchHealModelingArtifactsTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "ApplySurgicalDiffTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "QueryABoxTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "RunComputeUnitTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "SubmitModelingExperienceTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "CommitModelingExperienceTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "PublishModelingVersionTool"
+    }
+  ],
+  "rails": [
+    {
+      "file": "rails/modeling_guard.py",
+      "class": "ModelingFlowGuardRail"
+    }
+  ],
+  "skills": [
+    {
+      "dir": "skills/modeling_workflow",
+      "mode": "all"
+    }
+  ],
+  "metadata": {
+    "domain": "modeling-studio"
+  }
+}

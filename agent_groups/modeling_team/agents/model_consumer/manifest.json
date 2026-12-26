@@ -1,0 +1,56 @@
+{
+  "package_type": "agent_template",
+  "name": "model_consumer",
+  "display_name": {
+    "zh": "模型消费专家",
+    "en": "Model Consumer"
+  },
+  "description": "严格只读且物理隔离原始资料的独立模型消费专家：仅通过标准只读工具消费已建好的模型包（对象/规则/实例库/计算模块/只读快照）完成交互试问或高并发批量作答。",
+  "persona": {
+    "dir": "persona"
+  },
+  "tools": [
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "GetModelingStatusTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "QueryABoxTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "GetABoxInstancesTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "SearchOntologyTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "QueryModelingSnapshotTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "RunComputeUnitTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "AskModelConsumerTool"
+    },
+    {
+      "file": "tools/modeling_tools.py",
+      "class": "BatchAnswerCasesTool"
+    }
+  ],
+  "rails": [
+    {
+      "file": "rails/consumer_guard.py",
+      "class": "ConsumerIsolationRail"
+    }
+  ],
+  "skills": [],
+  "metadata": {
+    "domain": "modeling-studio"
+  }
+}
