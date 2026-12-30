@@ -1,0 +1,34 @@
+{
+  "package_type": "agent_template",
+  "name": "review_auditor",
+  "display_name": {
+    "zh": "质量复核员",
+    "en": "Quality Auditor"
+  },
+  "description": "严格只读的独立质量复核专家，负责审查方案边界、核对原文出处并执行全量模型规范校验。",
+  "display_description": {
+    "zh": "严格只读的独立质量复核专家，负责审查方案边界、核对原文出处并执行全量模型规范校验。",
+    "en": "严格只读的独立质量复核专家，负责审查方案边界、核对原文出处并执行全量模型规范校验。"
+  },
+  "persona": {
+    "dir": "./persona"
+  },
+  "mcps": [
+    {
+      "connector": "modeling-evidence"
+    },
+    {
+      "connector": "modeling-consume"
+    }
+  ],
+  "skills": [],
+  "tags": [
+    {
+      "zh": "建模工作室",
+      "en": "modeling-studio"
+    }
+  ],
+  "metadata": {
+    "domain": "modeling-studio"
+  }
+}

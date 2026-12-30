@@ -1,0 +1,34 @@
+{
+  "package_type": "agent_template",
+  "name": "result_verifier",
+  "display_name": {
+    "zh": "结果核验员",
+    "en": "Result Verifier"
+  },
+  "description": "严格只读的独立评测裁判，负责对知识消费专家的作答执行客观评分与一致性核验。",
+  "display_description": {
+    "zh": "严格只读的独立评测裁判，负责对知识消费专家的作答执行客观评分与一致性核验。",
+    "en": "严格只读的独立评测裁判，负责对知识消费专家的作答执行客观评分与一致性核验。"
+  },
+  "persona": {
+    "dir": "./persona"
+  },
+  "mcps": [
+    {
+      "connector": "modeling-evidence"
+    },
+    {
+      "connector": "modeling-consume"
+    }
+  ],
+  "skills": [],
+  "tags": [
+    {
+      "zh": "建模工作室",
+      "en": "modeling-studio"
+    }
+  ],
+  "metadata": {
+    "domain": "modeling-studio"
+  }
+}

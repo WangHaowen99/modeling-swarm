@@ -373,6 +373,7 @@ export interface ModelingEvaluation {
   eval_suite?: ModelingEvalSuiteReport | null;
   flywheel?: ModelingFlywheelReport | null;
   has_dev_suite?: boolean;
+  needs_reverify?: boolean;
   issues: ModelingVerifyIssue[];
   failing_files: string[];
 }
@@ -381,6 +382,54 @@ export interface ModelingUploadedFile {
   name: string;
   path: string;
   size_bytes: number;
+}
+
+export interface ModelingWorkspaceFacts {
+  has_sources: boolean;
+  has_artifacts: boolean;
+  verified: boolean;
+  verify_ok: boolean | null;
+  needs_reverify: boolean;
+  published: boolean;
+  source_count: number;
+  table_count: number;
+  chunk_count: number;
+  object_count: number;
+  operation_count: number;
+  rule_count: number;
+  metric_count: number;
+  artifact_count: number;
+  instance_count: number;
+  compute_unit_count: number;
+  has_blueprint: boolean;
+  blueprint_confirmed: boolean;
+  verify_status: 'unverified' | 'passed' | 'issues' | 'stale';
+  error_count: number;
+  warning_count: number;
+  publish_status: 'draft' | 'published';
+  published_version: string | null;
+  summary_text: string;
+}
+
+export interface ModelingExpertModelSlot {
+  id: string;
+  label: string;
+  model: string;
+  is_default: boolean;
+}
+
+export interface ModelingExpertModelOption {
+  id: string;
+  name: string;
+  provider?: string;
+}
+
+export interface ModelingExpertModelsPayload {
+  ok: boolean;
+  expert_models: Record<string, string | { model_name?: string; temperature?: number; max_tokens?: number }>;
+  experts: ModelingExpertModelSlot[];
+  available_models: ModelingExpertModelOption[];
+  config_path?: string;
 }
 
 export interface ModelingSessionState {
@@ -394,7 +443,9 @@ export interface ModelingSessionState {
   workspace_dir?: string;
   uploaded_files: ModelingUploadedFile[];
   steps: ModelingStep[];
-  rail_state: ModelingRailState | null;
+  workspace_facts?: ModelingWorkspaceFacts | null;
+  expert_models?: Record<string, string | { model_name?: string; temperature?: number; max_tokens?: number }>;
+  rail_state?: ModelingRailState | null;
   progress?: ModelingProgress | null;
   run_summary?: ModelingRunSummary | null;
   analysis: ModelingAnalysis | null;

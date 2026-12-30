@@ -1,0 +1,40 @@
+{
+  "package_type": "agent_template",
+  "name": "leader",
+  "display_name": {
+    "zh": "建模负责人",
+    "en": "Modeling Lead"
+  },
+  "description": "统筹建模任务拆解、专家协作、方案对齐、质检验收与版本发布，按资料特点灵活编排团队成员。",
+  "display_description": {
+    "zh": "统筹建模任务拆解、专家协作、方案对齐、质检验收与版本发布，按资料特点灵活编排团队成员。",
+    "en": "统筹建模任务拆解、专家协作、方案对齐、质检验收与版本发布，按资料特点灵活编排团队成员。"
+  },
+  "persona": {
+    "dir": "./persona"
+  },
+  "mcps": [
+    {
+      "connector": "modeling-admin"
+    },
+    {
+      "connector": "modeling-author"
+    },
+    {
+      "connector": "modeling-evidence"
+    },
+    {
+      "connector": "modeling-consume"
+    }
+  ],
+  "skills": [],
+  "tags": [
+    {
+      "zh": "建模工作室",
+      "en": "modeling-studio"
+    }
+  ],
+  "metadata": {
+    "domain": "modeling-studio"
+  }
+}

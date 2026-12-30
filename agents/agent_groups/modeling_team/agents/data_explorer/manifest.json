@@ -1,0 +1,34 @@
+{
+  "package_type": "agent_template",
+  "name": "data_explorer",
+  "display_name": {
+    "zh": "数据探查员",
+    "en": "Data Explorer"
+  },
+  "description": "负责只读探查上传的表格与数据库副本，核对真实表名、字段口径、主键、跨表关联与编码规则差异。",
+  "display_description": {
+    "zh": "负责只读探查上传的表格与数据库副本，核对真实表名、字段口径、主键、跨表关联与编码规则差异。",
+    "en": "负责只读探查上传的表格与数据库副本，核对真实表名、字段口径、主键、跨表关联与编码规则差异。"
+  },
+  "persona": {
+    "dir": "./persona"
+  },
+  "mcps": [
+    {
+      "connector": "modeling-evidence"
+    },
+    {
+      "connector": "modeling-consume"
+    }
+  ],
+  "skills": [],
+  "tags": [
+    {
+      "zh": "建模工作室",
+      "en": "modeling-studio"
+    }
+  ],
+  "metadata": {
+    "domain": "modeling-studio"
+  }
+}

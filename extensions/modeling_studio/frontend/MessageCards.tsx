@@ -125,7 +125,7 @@ function AnalysisCard({ state }: { state: ModelingSessionState }) {
           <span className="ms-card-meta">{analysis.summary}</span>
         </div>
         <span className={`ms-pill ${isReadingLive ? 'ms-pill--accent' : 'ms-pill--success'}`}>
-          {isReadingLive ? '并发研读中' : analysis.routed ? '已分类完成' : '完成'}
+          {isReadingLive ? '正在研读中' : analysis.routed ? '已分类完成' : '完成'}
         </span>
       </div>
 
@@ -326,8 +326,8 @@ function ConsultationCard({ state }: { state: ModelingSessionState }) {
               data-testid="modeling-studio-consult-member"
               data-variant="review_auditor"
             >
-              <SwarmExpertAvatar roleKey="review_auditor" alt="复核评审员" sizeClass="ms-swarm-avatar--md" />
-              <span className="ms-node-name">{auditor?.name || '复核评审员'}</span>
+              <SwarmExpertAvatar roleKey="review_auditor" alt="质量复核员" sizeClass="ms-swarm-avatar--md" />
+              <span className="ms-node-name">{auditor?.name || '质量复核员'}</span>
               <span className="ms-node-sub" title={auditor?.summary || '独立把关边界与口径'}>
                 {(auditor?.summary || '核对边界与口径冲突').slice(0, 22)}
               </span>
@@ -406,6 +406,15 @@ function BlueprintCard({ state, sessionId }: { state: ModelingSessionState; sess
     (bp.rules?.length || 0) +
     (bp.operations?.length || 0) +
     (bp.metrics?.length || 0);
+  const warningText = (bp.boundary_warning || '').trim();
+  const warningIsLong = warningText.length > 24 || warningText.includes('\n');
+  const boundaryRows = Math.min(
+    12,
+    Math.max(
+      3,
+      boundaryText.split('\n').reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / 42)), 0),
+    ),
+  );
 
   return (
     <div
@@ -416,7 +425,7 @@ function BlueprintCard({ state, sessionId }: { state: ModelingSessionState; sess
       <div className="ms-card-head">
         <div className="ms-card-title">
           <span>建模方案确认</span>
-          <span className="ms-card-meta">确认后锁定统一名称并并发生成模型</span>
+          <span className="ms-card-meta">确认后锁定术语表并生成知识</span>
           {bp.confirmed && <span className="ms-pill ms-pill--success">已确认</span>}
         </div>
         {bp.citation?.file && (
@@ -434,7 +443,7 @@ function BlueprintCard({ state, sessionId }: { state: ModelingSessionState; sess
 
       <div className="ms-bp-box">
         <div className="ms-bp-sec-head">
-          <span>1. 资料读取与重点提取</span>
+          <span className="ms-bp-sec-title">1. 资料读取与重点提取</span>
           <span className="ms-pill ms-pill--success">已设默认</span>
         </div>
         <div className="ms-bp-hint">{bp.extract_summary}</div>
@@ -451,13 +460,21 @@ function BlueprintCard({ state, sessionId }: { state: ModelingSessionState; sess
 
       <div className="ms-bp-box ms-bp-box--warn">
         <div className="ms-bp-sec-head">
-          <span>2. 业务对象「{bp.object_name}」范围界定</span>
-          <span className="ms-pill ms-pill--warn">{bp.boundary_warning || '建议核对'}</span>
+          <span className="ms-bp-sec-title">2. 业务对象「{bp.object_name}」范围界定</span>
+          <span className="ms-pill ms-pill--warn">
+            {warningIsLong ? '建议核对' : warningText || '建议核对'}
+          </span>
         </div>
         <div className="ms-bp-hint">{bp.boundary_hint}</div>
+        {warningIsLong && (
+          <details className="ms-bp-details">
+            <summary>查看复核意见</summary>
+            <div className="ms-bp-details-body">{warningText}</div>
+          </details>
+        )}
         <textarea
           className="ms-textarea"
-          rows={2}
+          rows={boundaryRows}
           value={boundaryText}
           disabled={bp.confirmed}
           data-testid="modeling-studio-blueprint-boundary-input"
@@ -468,7 +485,7 @@ function BlueprintCard({ state, sessionId }: { state: ModelingSessionState; sess
       {bp.segmentation_options.length > 0 && (
         <div className="ms-bp-box">
           <div className="ms-bp-sec-head">
-            <span>3. {bp.segmentation_title}</span>
+            <span className="ms-bp-sec-title">3. {bp.segmentation_title}</span>
             <span className="ms-pill ms-pill--accent">{bp.segmentation_badge}</span>
           </div>
           <div className="ms-bp-hint">{bp.segmentation_hint}</div>
@@ -611,6 +628,7 @@ function BuildCompleteCard({ state, sessionId }: { state: ModelingSessionState; 
   const isGeneratingLive =
     Boolean(progress?.running) &&
     (progress?.phase === 'stage2_generate' || progress?.phase === 'stage3_heal');
+  const canPublish = Boolean(state.evaluation?.ok) && !state.evaluation?.needs_reverify;
 
   if (!mv && !isGeneratingLive) return null;
 
@@ -626,11 +644,11 @@ function BuildCompleteCard({ state, sessionId }: { state: ModelingSessionState; 
           <div className="ms-card-title">
             <span>{isGeneratingLive ? '批量生成模型' : '模型构建与质量检查'}</span>
             {elapsedS > 0 && !isGeneratingLive && (
-              <span className="ms-card-meta">自动并发完成 · 耗时 {elapsedS.toFixed(1)} 秒</span>
+              <span className="ms-card-meta">自动完成 · 耗时 {elapsedS.toFixed(1)} 秒</span>
             )}
           </div>
           {isGeneratingLive ? (
-            <span className="ms-pill ms-pill--accent">并发进行中</span>
+            <span className="ms-pill ms-pill--accent">生成中</span>
           ) : (
             <span
               className={`ms-pill ${
@@ -717,7 +735,7 @@ function BuildCompleteCard({ state, sessionId }: { state: ModelingSessionState; 
               <span>检查详情</span>
             </button>
           )}
-          {state.stage !== 'published' && !isGeneratingLive && (
+          {state.published?.action !== 'publish' && !isGeneratingLive && (
             <>
               <button
                 type="button"
@@ -732,10 +750,17 @@ function BuildCompleteCard({ state, sessionId }: { state: ModelingSessionState; 
                 type="button"
                 className="ms-btn ms-btn--primary"
                 disabled={busyAction === 'publish'}
+                title={canPublish ? undefined : '尚未完成全量复验，点击将强制发布当前版本'}
                 data-testid="modeling-studio-publish-version-btn"
-                onClick={() => void publishModel(sessionId, 'publish')}
+                onClick={() => void publishModel(sessionId, 'publish', { force: !canPublish })}
               >
-                <span>{busyAction === 'publish' ? '正在发布…' : `正式发布 ${state.target_version}`}</span>
+                <span>
+                  {busyAction === 'publish'
+                    ? '正在发布…'
+                    : canPublish
+                      ? `发布 ${state.target_version}`
+                      : `强制发布 ${state.target_version}`}
+                </span>
               </button>
             </>
           )}

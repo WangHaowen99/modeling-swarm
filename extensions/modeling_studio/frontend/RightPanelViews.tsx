@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   ArrowRight,
   Check,
@@ -8,16 +8,574 @@ import {
   GitBranch,
   Loader2,
   Lock,
+  Plus,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 
+import { webRequest } from '../../../channels/web/frontend/src/services/webClient';
+import { MarkdownRenderer } from '../../../channels/web/frontend/src/components/MarkdownRenderer';
 import { useModelingStudioStore } from './store';
+import type { ModelingLedgerRow } from './types';
 
-type ModelSubView = 'relations' | 'flow' | 'instances' | 'cards' | 'sources';
+type ModelSubView = 'graph' | 'table' | 'entry' | 'sources';
 
 function displayItemName(relPath: string): string {
   const base = relPath.split('/').pop() || relPath;
   return base.replace(/\.md$/i, '');
+}
+
+const KIND_META: Record<string, { label: string; color: string; soft: string; glow: string; short: string }> = {
+  object: { label: '业务对象', short: '对象', color: '#07386f', soft: '#9fc8ff', glow: 'rgba(7,56,111,.52)' },
+  operation: { label: '业务操作', short: '操作', color: '#07513a', soft: '#a8dfc2', glow: 'rgba(7,81,58,.52)' },
+  rule: { label: '业务规则', short: '规则', color: '#5d3500', soft: '#f8ce5d', glow: 'rgba(93,53,0,.52)' },
+  metric: { label: '衡量指标', short: '指标', color: '#35166f', soft: '#cdb5ff', glow: 'rgba(53,22,111,.52)' },
+};
+const KIND_ORDER = ['object', 'operation', 'rule', 'metric'];
+
+function kindOfRow(row: ModelingLedgerRow): string {
+  const k = row.id.split(':')[0];
+  return KIND_META[k] ? k : 'object';
+}
+
+function WorkspaceFactsBar({ sessionId }: { sessionId: string }) {
+  const state = useModelingStudioStore((s) => s.sessions[sessionId]);
+  const openExpertModelsModal = useModelingStudioStore((s) => s.openExpertModelsModal);
+  const wf = state?.workspace_facts;
+  const overridesCount = Object.values(state?.expert_models || {}).filter((v) => (typeof v === 'string' ? Boolean(v.trim()) : Boolean(v?.model_name))).length;
+
+  return (
+    <div className="ms-facts-bar" data-testid="modeling-studio-workspace-facts">
+      <div className="ms-facts-summary">
+        <span className="ms-pill ms-pill--muted">{wf?.summary_text || '工作区已就绪'}</span>
+        {wf?.verified && (
+          <span className={`ms-pill ${wf.verify_ok && !wf.needs_reverify ? 'ms-pill--success' : 'ms-pill--warn'}`}>
+            {wf.verify_ok && !wf.needs_reverify
+              ? '已通过质检'
+              : wf.needs_reverify
+                ? '改动后待复验'
+                : `待修 ${wf.error_count} 项`}
+          </span>
+        )}
+      </div>
+      <button
+        type="button"
+        className="ms-btn ms-btn--compact"
+        data-testid="modeling-studio-expert-models-btn"
+        onClick={() => void openExpertModelsModal(sessionId)}
+      >
+        <SlidersHorizontal size={12} />
+        <span>{overridesCount > 0 ? `专家模型 (${overridesCount})` : '专家模型'}</span>
+      </button>
+    </div>
+  );
+}
+
+interface GraphNode {
+  id: string;
+  name: string;
+  kind: string;
+  x: number;
+  y: number;
+  r: number;
+  degree: number;
+  row: ModelingLedgerRow;
+}
+interface GraphEdge {
+  from: string;
+  to: string;
+  label: string;
+}
+
+function clipLabel(name: string, max = 14): string {
+  const s = String(name || '').trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+/** Deterministic force-directed layout (Fruchterman-Reingold style) settled synchronously. */
+function buildGraphLayout(rows: ModelingLedgerRow[], relations: Array<{ from: string; to: string; label: string }>) {
+  const norm = (v: string) => String(v || '').replace(/\s+/g, '').toLowerCase();
+  const byExact = new Map<string, ModelingLedgerRow>();
+  const byNorm = new Map<string, ModelingLedgerRow>();
+  rows.forEach((r) => {
+    byExact.set(r.name, r);
+    if (!byNorm.has(norm(r.name))) byNorm.set(norm(r.name), r);
+  });
+  const resolveRow = (name: string) => byExact.get(name) || byNorm.get(norm(name));
+
+  const edges: GraphEdge[] = [];
+  const seen = new Set<string>();
+  const degree: Record<string, number> = {};
+  relations.forEach((rel) => {
+    const ra = resolveRow(rel.from);
+    const rb = resolveRow(rel.to);
+    if (!ra || !rb || ra.id === rb.id) return;
+    const key = `${ra.id}->${rb.id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    edges.push({ from: ra.id, to: rb.id, label: rel.label });
+    degree[ra.id] = (degree[ra.id] || 0) + 1;
+    degree[rb.id] = (degree[rb.id] || 0) + 1;
+  });
+
+  const nodes: GraphNode[] = rows.map((row, i) => {
+    const kind = kindOfRow(row);
+    const angle = (i * 2.399963) % (Math.PI * 2);
+    const radius = 40 + 30 * Math.sqrt(i + 1);
+    return {
+      id: row.id,
+      name: row.name,
+      kind,
+      x: Math.cos(angle) * radius,
+      y: Math.sin(angle) * radius,
+      r: kind === 'object' ? 24 + Math.min(12, (degree[row.id] || 0) * 1.8) : 15,
+      degree: degree[row.id] || 0,
+      row,
+    };
+  });
+  const idx = new Map(nodes.map((n, i) => [n.id, i]));
+  const edgeIdx = edges
+    .map((e) => [idx.get(e.from)!, idx.get(e.to)!] as [number, number])
+    .filter(([a, b]) => a !== undefined && b !== undefined);
+
+  const N = nodes.length;
+  if (N > 1) {
+    const iterations = N > 150 ? 160 : 260;
+    let temp = 24;
+    for (let it = 0; it < iterations; it += 1) {
+      const dx = new Float64Array(N);
+      const dy = new Float64Array(N);
+      for (let i = 0; i < N; i += 1) {
+        for (let j = i + 1; j < N; j += 1) {
+          let vx = nodes[i].x - nodes[j].x;
+          let vy = nodes[i].y - nodes[j].y;
+          let d2 = vx * vx + vy * vy;
+          if (d2 < 0.01) {
+            vx = (i % 7) - 3 + 0.1;
+            vy = (j % 5) - 2 + 0.1;
+            d2 = vx * vx + vy * vy;
+          }
+          const d = Math.sqrt(d2);
+          const rep = (nodes[i].r + nodes[j].r + 26) ** 2 / d2 * 10;
+          dx[i] += (vx / d) * rep;
+          dy[i] += (vy / d) * rep;
+          dx[j] -= (vx / d) * rep;
+          dy[j] -= (vy / d) * rep;
+        }
+      }
+      for (const [a, b] of edgeIdx) {
+        const vx = nodes[b].x - nodes[a].x;
+        const vy = nodes[b].y - nodes[a].y;
+        const d = Math.max(1, Math.hypot(vx, vy));
+        const ideal = 120;
+        const f = (d - ideal) * 0.045;
+        dx[a] += (vx / d) * f;
+        dy[a] += (vy / d) * f;
+        dx[b] -= (vx / d) * f;
+        dy[b] -= (vy / d) * f;
+      }
+      for (let i = 0; i < N; i += 1) {
+        // gentle pull toward the same-kind centroid so kinds cluster naturally
+        dx[i] -= nodes[i].x * 0.012;
+        dy[i] -= nodes[i].y * 0.012;
+        const step = Math.hypot(dx[i], dy[i]);
+        if (step > 0.001) {
+          const move = Math.min(temp, step);
+          nodes[i].x += (dx[i] / step) * move;
+          nodes[i].y += (dy[i] / step) * move;
+        }
+      }
+      temp *= 0.985;
+    }
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  nodes.forEach((n) => {
+    minX = Math.min(minX, n.x - n.r - 74);
+    minY = Math.min(minY, n.y - n.r - 18);
+    maxX = Math.max(maxX, n.x + n.r + 74);
+    maxY = Math.max(maxY, n.y + n.r + 18);
+  });
+  const pad = 24;
+  nodes.forEach((n) => {
+    n.x = n.x - minX + pad;
+    n.y = n.y - minY + pad;
+  });
+  return {
+    nodes,
+    edges,
+    width: Math.max(320, maxX - minX + pad * 2),
+    height: Math.max(240, maxY - minY + pad * 2),
+  };
+}
+
+function nodeShapePath(n: GraphNode): string {
+  // rule: hexagon; others drawn as rect/circle/pill via JSX
+  const w = n.r * 2.6;
+  const h = n.r * 1.9;
+  const c = w * 0.28;
+  return `M ${-w / 2 + c} ${-h / 2} L ${w / 2 - c} ${-h / 2} L ${w / 2} 0 L ${w / 2 - c} ${h / 2} L ${-w / 2 + c} ${h / 2} L ${-w / 2} 0 Z`;
+}
+
+function ModelGraphView({
+  rows,
+  relations,
+  onOpen,
+}: {
+  rows: ModelingLedgerRow[];
+  relations: Array<{ from: string; to: string; label: string }>;
+  onOpen: (rowId: string) => void;
+}) {
+  const layout = useMemo(() => buildGraphLayout(rows, relations), [rows, relations]);
+  const [hoverId, setHoverId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [hiddenKinds, setHiddenKinds] = useState<Set<string>>(new Set());
+  const [scale, setScale] = useState(1);
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const [graphQuery, setGraphQuery] = useState('');
+  const [dragged, setDragged] = useState<Record<string, { x: number; y: number }>>({});
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{ id: number; sx: number; sy: number; ox: number; oy: number; moved: boolean } | null>(null);
+  const nodeDragRef = useRef<{ id: string; sx: number; sy: number; ox: number; oy: number; moved: boolean } | null>(null);
+
+  const nodes = useMemo(
+    () => layout.nodes.map((n) => (dragged[n.id] ? { ...n, ...dragged[n.id] } : n)),
+    [layout, dragged],
+  );
+  const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const kinds = layout.nodes.reduce<Record<string, number>>((acc, n) => {
+    acc[n.kind] = (acc[n.kind] || 0) + 1;
+    return acc;
+  }, {});
+
+  const visibleEdges = useMemo(
+    () => layout.edges.filter((e) => {
+      const a = nodeMap.get(e.from);
+      const b = nodeMap.get(e.to);
+      return a && b && !hiddenKinds.has(a.kind) && !hiddenKinds.has(b.kind);
+    }),
+    [layout, hiddenKinds, nodeMap],
+  );
+  const visibleNodes = useMemo(() => nodes.filter((n) => !hiddenKinds.has(n.kind)), [nodes, hiddenKinds]);
+
+  const focusId = hoverId || selectedId;
+  const neighbors = useMemo(() => {
+    if (!focusId) return null;
+    const set = new Set<string>([focusId]);
+    visibleEdges.forEach((e) => {
+      if (e.from === focusId) set.add(e.to);
+      if (e.to === focusId) set.add(e.from);
+    });
+    return set;
+  }, [focusId, visibleEdges]);
+  const matchedIds = useMemo(() => {
+    const q = graphQuery.trim().toLowerCase();
+    if (!q) return null;
+    const set = new Set<string>();
+    visibleNodes.forEach((n) => {
+      if (n.name.toLowerCase().includes(q) || (n.row.col2 || '').toLowerCase().includes(q)) set.add(n.id);
+    });
+    return set;
+  }, [graphQuery, visibleNodes]);
+
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return undefined;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const factor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
+      setScale((prev) => Math.max(0.35, Math.min(3, +(prev * factor).toFixed(3))));
+    };
+    svg.addEventListener('wheel', onWheel, { passive: false });
+    return () => svg.removeEventListener('wheel', onWheel);
+  }, []);
+
+  const fitView = () => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const pad = 16;
+    const fit = Math.min((rect.width - pad * 2) / layout.width, (rect.height - pad * 2) / layout.height);
+    const nextScale = Math.max(0.35, Math.min(1.5, +fit.toFixed(3)));
+    setScale(nextScale);
+    setOffset({
+      x: (rect.width - layout.width * nextScale) / 2,
+      y: (rect.height - layout.height * nextScale) / 2,
+    });
+  };
+  useEffect(() => {
+    fitView();
+    const stage = stageRef.current;
+    if (!stage || typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(() => fitView());
+    observer.observe(stage);
+    return () => observer.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layout.width, layout.height]);
+
+  if (layout.nodes.length === 0) {
+    return (
+      <div className="ms-card-meta" data-testid="modeling-studio-graph-empty">
+        当前还没有可展示的业务对象、规则或指标。
+      </div>
+    );
+  }
+
+  const selectedNode = selectedId ? nodeMap.get(selectedId) : undefined;
+  const selectedRelations = selectedId
+    ? layout.edges
+        .filter((e) => e.from === selectedId || e.to === selectedId)
+        .map((e) => {
+          const other = nodeMap.get(e.from === selectedId ? e.to : e.from);
+          return other ? { name: other.name, label: e.label } : null;
+        })
+        .filter(Boolean) as Array<{ name: string; label: string }>
+    : [];
+
+  return (
+    <div className="ms-graph-wrap" data-testid="modeling-studio-graph-view">
+      <div className="ms-graph-toolbar">
+        <div className="ms-graph-legend">
+          {KIND_ORDER.filter((k) => kinds[k]).map((kind) => {
+            const meta = KIND_META[kind];
+            const off = hiddenKinds.has(kind);
+            return (
+              <button
+                key={kind}
+                type="button"
+                className={`ms-graph-legend-btn ${off ? 'ms-graph-legend-btn--off' : ''}`}
+                aria-pressed={!off}
+                data-testid={`modeling-studio-graph-legend-${kind}`}
+                onClick={() =>
+                  setHiddenKinds((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(kind)) next.delete(kind);
+                    else next.add(kind);
+                    return next;
+                  })
+                }
+              >
+                <span className="ms-graph-swatch" style={{ background: meta.soft, borderColor: meta.color }} />
+                {meta.short}
+                <small>{kinds[kind]}</small>
+              </button>
+            );
+          })}
+        </div>
+        <div className="ms-graph-actions">
+          <input
+            type="text"
+            className="ms-search-input ms-graph-search"
+            placeholder="搜索节点…"
+            value={graphQuery}
+            data-testid="modeling-studio-graph-search"
+            onChange={(e) => setGraphQuery(e.target.value)}
+          />
+          <button type="button" className="ms-btn ms-btn--sm" aria-label="缩小" onClick={() => setScale((v) => Math.max(0.35, +(v / 1.15).toFixed(3)))}>−</button>
+          <button type="button" className="ms-btn ms-btn--sm" aria-label="放大" onClick={() => setScale((v) => Math.min(3, +(v * 1.15).toFixed(3)))}>+</button>
+          <button type="button" className="ms-btn ms-btn--sm" onClick={fitView}>适应窗口</button>
+        </div>
+      </div>
+      <div className="ms-graph-stage" ref={stageRef}>
+        <svg
+          ref={svgRef}
+          className="ms-graph-svg"
+          onPointerDown={(e) => {
+            dragRef.current = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: offset.x, oy: offset.y, moved: false };
+          }}
+          onPointerMove={(e) => {
+            const nd = nodeDragRef.current;
+            if (nd) {
+              const dx = (e.clientX - nd.sx) / scale;
+              const dy = (e.clientY - nd.sy) / scale;
+              if (Math.abs(e.clientX - nd.sx) + Math.abs(e.clientY - nd.sy) > 3) nd.moved = true;
+              if (nd.moved) setDragged((prev) => ({ ...prev, [nd.id]: { x: nd.ox + dx, y: nd.oy + dy } }));
+              return;
+            }
+            const drag = dragRef.current;
+            if (!drag) return;
+            const dx = e.clientX - drag.sx;
+            const dy = e.clientY - drag.sy;
+            if (Math.abs(dx) + Math.abs(dy) > 3) {
+              if (!drag.moved) {
+                try {
+                  e.currentTarget.setPointerCapture?.(e.pointerId);
+                } catch {
+                  // ignore
+                }
+              }
+              drag.moved = true;
+            }
+            if (drag.moved) setOffset({ x: drag.ox + dx, y: drag.oy + dy });
+          }}
+          onPointerUp={() => {
+            dragRef.current = null;
+            nodeDragRef.current = null;
+          }}
+          onPointerCancel={() => {
+            dragRef.current = null;
+            nodeDragRef.current = null;
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSelectedId(null);
+          }}
+        >
+          <g transform={`translate(${offset.x} ${offset.y}) scale(${scale})`}>
+            {visibleEdges.map((edge, i) => {
+              const a = nodeMap.get(edge.from);
+              const b = nodeMap.get(edge.to);
+              if (!a || !b) return null;
+              const active = focusId !== null && (edge.from === focusId || edge.to === focusId);
+              const meta = KIND_META[a.kind];
+              return (
+                <line
+                  key={`${edge.from}-${edge.to}-${i}`}
+                  x1={a.x}
+                  y1={a.y}
+                  x2={b.x}
+                  y2={b.y}
+                  stroke={active ? meta.color : '#94a0ae'}
+                  strokeWidth={active ? 1.8 : 0.9}
+                  strokeOpacity={focusId ? (active ? 0.85 : 0.1) : 0.42}
+                />
+              );
+            })}
+            {visibleNodes.map((node) => {
+              const meta = KIND_META[node.kind];
+              const isSelected = selectedId === node.id;
+              const hasNeighbors = neighbors !== null && neighbors.size > 1;
+              const dimmed =
+                (hasNeighbors && !neighbors!.has(node.id)) ||
+                (matchedIds !== null && !matchedIds.has(node.id));
+              const showLabel = true;
+              return (
+                <g
+                  key={node.id}
+                  className={`ms-graph-node ${isSelected ? 'is-selected' : ''}`}
+                  data-testid="modeling-studio-graph-node"
+                  data-variant={node.id}
+                  opacity={dimmed ? 0.16 : 1}
+                  transform={`translate(${node.x} ${node.y})`}
+                  onMouseEnter={() => setHoverId(node.id)}
+                  onMouseLeave={() => setHoverId((cur) => (cur === node.id ? null : cur))}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    nodeDragRef.current = { id: node.id, sx: e.clientX, sy: e.clientY, ox: node.x, oy: node.y, moved: false };
+                  }}
+                  onPointerUp={(e) => {
+                    const nd = nodeDragRef.current;
+                    nodeDragRef.current = null;
+                    e.stopPropagation();
+                    if (nd && !nd.moved) setSelectedId(node.id);
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    if (!nodeDragRef.current?.moved) onOpen(node.id);
+                  }}
+                >
+                  <title>{node.name}</title>
+                  {node.kind === 'object' && (
+                    <circle r={node.r} fill={meta.soft} stroke={meta.color} strokeWidth={isSelected || focusId === node.id ? 2 : 1} />
+                  )}
+                  {node.kind === 'operation' && (
+                    <rect x={-node.r * 1.25} y={-node.r * 0.8} width={node.r * 2.5} height={node.r * 1.6} rx={8} fill={meta.soft} stroke={meta.color} strokeWidth={isSelected ? 2 : 1} />
+                  )}
+                  {node.kind === 'rule' && (
+                    <path d={nodeShapePath(node)} fill={meta.soft} stroke={meta.color} strokeWidth={isSelected ? 2 : 1} />
+                  )}
+                  {node.kind === 'metric' && (
+                    <rect x={-node.r * 1.35} y={-node.r * 0.72} width={node.r * 2.7} height={node.r * 1.44} rx={node.r * 0.72} fill={meta.soft} stroke={meta.color} strokeWidth={isSelected ? 2 : 1} />
+                  )}
+                  {showLabel && (
+                    <text
+                      className="ms-graph-node-label"
+                      y={node.r + (node.kind === 'object' ? 15 : 12)}
+                      textAnchor="middle"
+                      style={{ fontSize: `${12 / Math.max(scale, 0.35)}px` }}
+                      opacity={dimmed ? 0.4 : 1}
+                    >
+                      <title>{node.name}</title>
+                      {clipLabel(node.name, node.kind === 'object' ? 10 : 14)}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+          </g>
+        </svg>
+        {selectedNode ? (
+          <aside className="ms-graph-summary" data-testid="modeling-studio-graph-tip">
+            <button
+              type="button"
+              className="ms-graph-summary-close"
+              aria-label="关闭摘要"
+              onClick={() => setSelectedId(null)}
+            >
+              <X size={12} />
+            </button>
+            <span className="ms-graph-summary-kind" style={{ color: KIND_META[selectedNode.kind].color }}>
+              {KIND_META[selectedNode.kind].label}
+            </span>
+            <strong title={selectedNode.name}>{selectedNode.name}</strong>
+            {selectedNode.row.col2 && selectedNode.row.col2 !== '—' && (
+              <p>{selectedNode.row.col2}</p>
+            )}
+            <small>{selectedRelations.length} 条关联关系</small>
+            {selectedRelations.length > 0 && (
+              <div className="ms-graph-summary-rels">
+                {selectedRelations.slice(0, 8).map((rel, i) => (
+                  <span key={i} className="ms-graph-tip-rel">
+                    {rel.label} · {clipLabel(rel.name, 16)}
+                  </span>
+                ))}
+              </div>
+            )}
+            <button
+              type="button"
+              className="ms-btn ms-btn--primary ms-btn--sm"
+              data-testid="modeling-studio-graph-open-entry"
+              onClick={() => onOpen(selectedNode.id)}
+            >
+              打开条目
+            </button>
+          </aside>
+        ) : (
+          <div className="ms-graph-hint">悬停高亮关联 · 单击节点看摘要 · 双击或「打开条目」进入详情 · 拖动节点可调整位置 · 滚轮缩放</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function EntryMarkdown({ content, onOpenName }: { content: string; onOpenName: (name: string) => void }) {
+  const prepared = useMemo(() => {
+    // [[对象名]] 维基链接转成标准 Markdown 链接，点击跳转到对应条目
+    return String(content || '')
+      .replace(/\[\[([^\]|#]+)(?:\|[^\]]+)?\]\]/g, (_m, name: string) => `[${name.trim()}](entry://${encodeURIComponent(name.trim())})`)
+      .replace(/^###\s+/gm, '#### ')
+      .replace(/^##\s+/gm, '### ')
+      .replace(/^#\s+/gm, '## ');
+  }, [content]);
+  return (
+    <div className="ms-entry-markdown chat-markdown">
+      <MarkdownRenderer
+        content={prepared}
+        className="chat-text chat-markdown"
+        onLinkClick={(href) => {
+          if (href.startsWith('entry://')) {
+            const name = decodeURIComponent(href.slice('entry://'.length));
+            onOpenName(name);
+            return true;
+          }
+          return false;
+        }}
+      />
+    </div>
+  );
 }
 
 export function ModelViewTab({ sessionId }: { sessionId: string | null }) {
@@ -29,13 +587,17 @@ export function ModelViewTab({ sessionId }: { sessionId: string | null }) {
   const inlineExcerpt = useModelingStudioStore((s) => s.inlineCitationExcerpt);
   const inlineLoading = useModelingStudioStore((s) => s.inlineCitationLoading);
 
-  const [subView, setSubView] = useState<ModelSubView>('flow');
+  const [subView, setSubView] = useState<ModelSubView>('graph');
   const [selectedStageId, setSelectedStageId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  const [visibleLimit, setVisibleLimit] = useState(40);
+  const [kindFilter, setKindFilter] = useState<string>('all');
+  const [selectedRowId, setSelectedRowId] = useState<string | null>(null);
+  const [entryContent, setEntryContent] = useState('');
+  const [entryLoading, setEntryLoading] = useState(false);
+  const [entryError, setEntryError] = useState('');
 
   const mv = state?.model_view;
-  const paramCards = mv?.parameter_cards || [];
-  const instancesLedger = mv?.instances_ledger || [];
 
   useEffect(() => {
     if (!mv?.ledger_rows.length) return;
@@ -44,9 +606,24 @@ export function ModelViewTab({ sessionId }: { sessionId: string | null }) {
     }
   }, [mv?.ledger_rows.length, inlineCitation, previewCitationInline, sid]);
 
+  useEffect(() => {
+    setVisibleLimit(40);
+  }, [query, selectedStageId, kindFilter, mv?.ledger_rows.length]);
+
+  const kindCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: 0 };
+    (mv?.ledger_rows || []).forEach((row) => {
+      const k = kindOfRow(row);
+      counts[k] = (counts[k] || 0) + 1;
+      counts.all += 1;
+    });
+    return counts;
+  }, [mv]);
+
   const filteredRows = useMemo(() => {
     if (!mv) return [];
     let rows = mv.ledger_rows;
+    if (kindFilter !== 'all') rows = rows.filter((r) => kindOfRow(r) === kindFilter);
     if (selectedStageId) {
       const stage = mv.flow_stages.find((s) => s.id === selectedStageId);
       if (stage) {
@@ -69,31 +646,45 @@ export function ModelViewTab({ sessionId }: { sessionId: string | null }) {
         r.col2.toLowerCase().includes(q) ||
         r.col3.toLowerCase().includes(q),
     );
-  }, [mv, query, selectedStageId]);
+  }, [mv, query, selectedStageId, kindFilter]);
 
-  const filteredParamCards = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return paramCards;
-    return paramCards.filter(
-      (c) =>
-        c.entity_name.toLowerCase().includes(q) ||
-        c.scale.toLowerCase().includes(q) ||
-        c.operating_range.toLowerCase().includes(q) ||
-        c.summary.toLowerCase().includes(q),
-    );
-  }, [paramCards, query]);
+  const visibleRows = useMemo(
+    () => filteredRows.slice(0, visibleLimit),
+    [filteredRows, visibleLimit],
+  );
 
-  const filteredInstances = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return instancesLedger;
-    return instancesLedger.filter(
-      (r) =>
-        r.name.toLowerCase().includes(q) ||
-        r.group.toLowerCase().includes(q) ||
-        r.category.toLowerCase().includes(q) ||
-        r.summary.toLowerCase().includes(q),
-    );
-  }, [instancesLedger, query]);
+  const selectedRow = useMemo(
+    () => (mv?.ledger_rows || []).find((r) => r.id === selectedRowId) || null,
+    [mv, selectedRowId],
+  );
+
+  useEffect(() => {
+    if (subView !== 'entry' || !selectedRow) return undefined;
+    const kind = kindOfRow(selectedRow);
+    const file = `ontology/${kind}/${selectedRow.name}.md`;
+    let cancelled = false;
+    setEntryLoading(true);
+    setEntryError('');
+    setEntryContent('');
+    webRequest<{ ok?: boolean; content?: string; error?: string }>('modeling.studio.artifact.read', {
+      session_id: sid,
+      file,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.ok) setEntryContent(String(res.content || ''));
+        else setEntryError(String(res?.error || '读取条目内容失败'));
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setEntryError(err instanceof Error ? err.message : '读取条目内容失败');
+      })
+      .finally(() => {
+        if (!cancelled) setEntryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [subView, selectedRow, sid]);
 
   const inlineSnippet = useMemo(() => {
     if (!inlineExcerpt) return '';
@@ -108,10 +699,16 @@ export function ModelViewTab({ sessionId }: { sessionId: string | null }) {
       .slice(0, 140);
   }, [inlineExcerpt]);
 
+  const openEntry = (rowId: string) => {
+    setSelectedRowId(rowId);
+    setSubView('entry');
+  };
+
   if (!mv) {
     const progress = state?.progress;
     return (
       <div className="ms-panel" data-testid="modeling-studio-tab-view-empty">
+        <WorkspaceFactsBar sessionId={sid} />
         {progress?.running ? (
           <div className="ms-live-progress">
             <div className="ms-live-progress-head">
@@ -137,64 +734,45 @@ export function ModelViewTab({ sessionId }: { sessionId: string | null }) {
     );
   }
 
+  const entryRelations = selectedRow
+    ? {
+        outgoing: mv.relations.filter((r) => r.from === selectedRow.name),
+        incoming: mv.relations.filter((r) => r.to === selectedRow.name),
+      }
+    : { outgoing: [], incoming: [] };
+
+  const pickRowByName = (name: string): ModelingLedgerRow | undefined => {
+    const exact = mv.ledger_rows.find((r) => r.name === name);
+    if (exact) return exact;
+    const norm = (v: string) => String(v || '').replace(/\s+/g, '').toLowerCase();
+    return mv.ledger_rows.find((r) => norm(r.name) === norm(name));
+  };
+
+  const tabs: Array<{ id: ModelSubView; label: string }> = [
+    { id: 'graph', label: '图' },
+    { id: 'table', label: '表' },
+    { id: 'entry', label: '条目' },
+    { id: 'sources', label: '原始资料' },
+  ];
+
   return (
     <div className="ms-panel" data-testid="modeling-studio-tab-view">
+      <WorkspaceFactsBar sessionId={sid} />
       <div className="ms-subtab-bar">
         <div className="ms-subtabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subView === 'relations'}
-            className={`ms-subtab ${subView === 'relations' ? 'ms-subtab--active' : ''}`}
-            data-testid="modeling-studio-subtab-relations"
-            onClick={() => setSubView('relations')}
-          >
-            对象关系
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subView === 'flow'}
-            className={`ms-subtab ${subView === 'flow' ? 'ms-subtab--active' : ''}`}
-            data-testid="modeling-studio-subtab-flow"
-            onClick={() => setSubView('flow')}
-          >
-            结构与清单
-          </button>
-          {instancesLedger.length > 0 && (
+          {tabs.map((tab) => (
             <button
+              key={tab.id}
               type="button"
               role="tab"
-              aria-selected={subView === 'instances'}
-              className={`ms-subtab ${subView === 'instances' ? 'ms-subtab--active' : ''}`}
-              data-testid="modeling-studio-subtab-instances"
-              onClick={() => setSubView('instances')}
+              aria-selected={subView === tab.id}
+              className={`ms-subtab ${subView === tab.id ? 'ms-subtab--active' : ''}`}
+              data-testid={`modeling-studio-subtab-${tab.id}`}
+              onClick={() => setSubView(tab.id)}
             >
-              实例清单 ({instancesLedger.length})
+              {tab.label}
             </button>
-          )}
-          {paramCards.length > 0 && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={subView === 'cards'}
-              className={`ms-subtab ${subView === 'cards' ? 'ms-subtab--active' : ''}`}
-              data-testid="modeling-studio-subtab-cards"
-              onClick={() => setSubView('cards')}
-            >
-              要点卡 ({paramCards.length})
-            </button>
-          )}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subView === 'sources'}
-            className={`ms-subtab ${subView === 'sources' ? 'ms-subtab--active' : ''}`}
-            data-testid="modeling-studio-subtab-sources"
-            onClick={() => setSubView('sources')}
-          >
-            原始资料
-          </button>
+          ))}
         </div>
         <div className="ms-subtab-pills">
           {mv.stats_pills.map((pill, i) => (
@@ -208,142 +786,352 @@ export function ModelViewTab({ sessionId }: { sessionId: string | null }) {
         </div>
       </div>
 
-      {subView === 'relations' && (
-        <div className="ms-rel-view" data-testid="modeling-studio-relations-view">
-          {mv.relations.length > 0 ? (
+      {subView === 'graph' && (
+        <ModelGraphView rows={mv.ledger_rows} relations={mv.relations} onOpen={openEntry} />
+      )}
+
+      {subView === 'table' && (
+        <>
+          {mv.flow_stages.length > 0 && (
+            <div className="ms-flow-box" data-testid="modeling-studio-flow-stages">
+              <div className="ms-flow-legend-row">
+                <span className="ms-card-meta">点击分组可快速筛选下方清单</span>
+                {selectedStageId && (
+                  <button
+                    type="button"
+                    className="ms-link-btn"
+                    onClick={() => setSelectedStageId(null)}
+                  >
+                    显示全部
+                  </button>
+                )}
+              </div>
+              <div className="ms-flow-chain">
+                {mv.flow_stages.map((st, idx) => {
+                  const isSelected = selectedStageId === st.id;
+                  const toneClass =
+                    st.kind_key === 'loop'
+                      ? 'ms-flow-node--loop'
+                      : st.kind_key === 'sink'
+                        ? 'ms-flow-node--end'
+                        : 'ms-flow-node--seq';
+                  return (
+                    <Fragment key={st.id}>
+                      <button
+                        type="button"
+                        className={`ms-flow-node ${toneClass} ${isSelected ? 'ms-flow-node--selected' : ''}`}
+                        data-testid="modeling-studio-flow-stage"
+                        data-variant={st.id}
+                        onClick={() => setSelectedStageId(isSelected ? null : st.id)}
+                      >
+                        <div className="ms-flow-node-title">{st.title}</div>
+                        <ul className="ms-flow-node-units">
+                          {st.units.slice(0, 4).map((u) => (
+                            <li key={u}>· {u}</li>
+                          ))}
+                        </ul>
+                        <div className="ms-flow-node-foot">{st.note}</div>
+                      </button>
+                      {idx < mv.flow_stages.length - 1 && (
+                        <span className="ms-flow-arrow" aria-hidden="true">
+                          <ArrowRight size={13} />
+                        </span>
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="ms-ledger-section">
+            <div className="ms-kind-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kindFilter === 'all'}
+                className={`ms-kind-tab ${kindFilter === 'all' ? 'ms-kind-tab--active' : ''}`}
+                data-testid="modeling-studio-kind-all"
+                onClick={() => setKindFilter('all')}
+              >
+                全部 <span className="ms-kind-tab-count">{kindCounts.all || 0}</span>
+              </button>
+              {KIND_ORDER.filter((k) => (kindCounts[k] || 0) > 0).map((kind) => (
+                <button
+                  key={kind}
+                  type="button"
+                  role="tab"
+                  aria-selected={kindFilter === kind}
+                  className={`ms-kind-tab ${kindFilter === kind ? 'ms-kind-tab--active' : ''}`}
+                  data-testid={`modeling-studio-kind-${kind}`}
+                  onClick={() => setKindFilter(kind)}
+                >
+                  <span className="ms-graph-dot" style={{ background: KIND_META[kind].color }} />
+                  {KIND_META[kind].label}
+                  <span className="ms-kind-tab-count">{kindCounts[kind] || 0}</span>
+                </button>
+              ))}
+            </div>
+            <div className="ms-panel-head">
+              <span className="ms-ledger-heading">{mv.ledger_title}</span>
+              <input
+                type="text"
+                className="ms-search-input"
+                style={{ width: 180 }}
+                placeholder="搜索名称、说明或来源…"
+                value={query}
+                data-testid="modeling-studio-ledger-search"
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
             <div className="ms-table-wrap">
-              <table className="ms-table">
+              <table className="ms-table" data-testid="modeling-studio-ledger-table">
                 <thead>
                   <tr>
-                    <th>主体</th>
-                    <th>关联方式</th>
-                    <th>关联对象</th>
+                    {mv.ledger_columns.map((col) => (
+                      <th key={col}>{col}</th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>
-                  {mv.relations.map((rel, i) => (
-                    <tr key={`${rel.from}-${rel.label}-${rel.to}-${i}`}>
-                      <td style={{ fontWeight: 600 }}>{rel.from}</td>
-                      <td>
-                        <span className="ms-stage-pill ms-stage-pill--blue">{rel.label}</span>
-                      </td>
-                      <td style={{ fontWeight: 600 }}>{rel.to}</td>
-                    </tr>
-                  ))}
+                  {visibleRows.map((row, idx) => {
+                    const isCited =
+                      inlineCitation?.file === row.citation.file &&
+                      inlineCitation?.line === row.citation.line;
+                    return (
+                      <tr
+                        key={row.id}
+                        className={`ms-row-enter ms-row-clickable ${isCited ? 'ms-table-row--active' : ''}`}
+                        style={{ '--ms-row-index': String(Math.min(idx, 16)) } as CSSProperties}
+                        data-testid="modeling-studio-ledger-row"
+                        data-variant={row.id}
+                        onClick={() => openEntry(row.id)}
+                      >
+                        <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>{row.name}</td>
+                        <td style={{ whiteSpace: 'nowrap' }}>
+                          <span
+                            className={`ms-stage-pill ${
+                              row.group_tone === 'purple' ? 'ms-stage-pill--purple' : 'ms-stage-pill--blue'
+                            }`}
+                          >
+                            {row.group}
+                          </span>
+                        </td>
+                        <td className="ms-table-col1" title={row.col1}>
+                          {row.col1}
+                        </td>
+                        <td className="ms-table-desc" title={row.col2}>
+                          {row.col2}
+                        </td>
+                        <td style={{ whiteSpace: 'nowrap' }}>
+                          <button
+                            type="button"
+                            className={`ms-cite-btn ${isCited ? 'ms-cite-btn--active' : ''}`}
+                            data-testid="modeling-studio-ledger-cite-btn"
+                            data-variant={row.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void previewCitationInline(row.citation, sid);
+                            }}
+                          >
+                            <span className="ms-cite-tag">MD</span>
+                            <span>{row.citation.label}</span>
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
-          ) : (
-            <div className="ms-card-meta">当前整理的内容中暂未发现明确的跨对象关联。</div>
-          )}
-        </div>
+            {filteredRows.length > visibleLimit && (
+              <div className="ms-ledger-more">
+                <button
+                  type="button"
+                  className="ms-btn ms-btn--sm"
+                  data-testid="modeling-studio-ledger-more"
+                  onClick={() => setVisibleLimit((n) => n + 40)}
+                >
+                  显示更多（还有 {filteredRows.length - visibleLimit} 条）
+                </button>
+              </div>
+            )}
+
+            {inlineCitation && (
+              <div className="ms-inline-cite-bar" data-testid="modeling-studio-inline-citation-bar">
+                <div className="ms-inline-cite-text">
+                  <strong>
+                    原文摘录 · {inlineCitation.label}（第 {inlineCitation.line} 行）：
+                  </strong>
+                  <span>
+                    {inlineLoading
+                      ? '正在读取原文…'
+                      : inlineSnippet
+                        ? `「${inlineSnippet}…」`
+                        : inlineCitation.file.split('/').pop()}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="ms-inline-cite-open"
+                  data-testid="modeling-studio-inline-citation-open-full"
+                  onClick={() => void openCitation(inlineCitation, sid)}
+                >
+                  <span>打开全文</span>
+                  <ExternalLink size={11} />
+                </button>
+              </div>
+            )}
+          </div>
+        </>
       )}
 
-      {subView === 'instances' && instancesLedger.length > 0 && (
-        <div className="ms-ledger-section" data-testid="modeling-studio-instances-view">
-          <div className="ms-panel-head">
-            <span className="ms-ledger-heading">实例清单</span>
-            <input
-              type="text"
-              className="ms-search-input"
-              style={{ width: 180 }}
-              placeholder="搜索条目、分类或说明…"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </div>
-          <div className="ms-table-wrap">
-            <table className="ms-table">
-              <thead>
-                <tr>
-                  <th>名称</th>
-                  <th>分组</th>
-                  <th>分类</th>
-                  <th>核心说明</th>
-                  <th>原文出处</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredInstances.map((row) => (
-                  <tr key={row.id}>
-                    <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>{row.name}</td>
-                    <td>
-                      <span className="ms-stage-pill ms-stage-pill--purple">{row.group}</span>
-                    </td>
-                    <td className="ms-table-col1">{row.category}</td>
-                    <td className="ms-table-desc" title={row.summary}>
-                      {row.summary}
-                    </td>
-                    <td style={{ whiteSpace: 'nowrap' }}>
-                      <button
-                        type="button"
-                        className="ms-cite-btn"
-                        onClick={() => void openCitation(row.citation, sid)}
-                      >
-                        <span>{row.citation.label}</span>
-                      </button>
-                    </td>
-                  </tr>
+      {subView === 'entry' && (
+        <div className="ms-entry-view" data-testid="modeling-studio-entry-view">
+          {!selectedRow ? (
+            <>
+              <div className="ms-card-meta" style={{ marginBottom: 8 }}>
+                从「图」或「表」里选择一个条目查看详情，也可以直接在下面选择。
+              </div>
+              <div className="ms-entry-picker">
+                {mv.ledger_rows.map((row) => (
+                  <button
+                    key={row.id}
+                    type="button"
+                    className="ms-entry-pick"
+                    data-testid="modeling-studio-entry-pick"
+                    data-variant={row.id}
+                    onClick={() => setSelectedRowId(row.id)}
+                  >
+                    <span className="ms-graph-dot" style={{ background: KIND_META[kindOfRow(row)].color }} />
+                    <span className="ms-entry-pick-name">{row.name}</span>
+                    <span className="ms-card-meta">{KIND_META[kindOfRow(row)].label}</span>
+                  </button>
                 ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="ms-entry-head">
+                <div className="ms-entry-title">
+                  <span className="ms-graph-dot" style={{ background: KIND_META[kindOfRow(selectedRow)].color }} />
+                  <strong data-testid="modeling-studio-entry-name">{selectedRow.name}</strong>
+                  <span
+                    className={`ms-stage-pill ${
+                      selectedRow.group_tone === 'purple' ? 'ms-stage-pill--purple' : 'ms-stage-pill--blue'
+                    }`}
+                  >
+                    {KIND_META[kindOfRow(selectedRow)].label}
+                  </span>
+                </div>
+                <div className="ms-entry-head-actions">
+                  <button
+                    type="button"
+                    className="ms-btn ms-btn--sm"
+                    data-testid="modeling-studio-entry-back"
+                    onClick={() => setSubView('table')}
+                  >
+                    返回表视图
+                  </button>
+                  <button
+                    type="button"
+                    className="ms-btn ms-btn--sm"
+                    onClick={() => setSubView('graph')}
+                  >
+                    返回图视图
+                  </button>
+                  <button
+                    type="button"
+                    className={`ms-cite-btn ${
+                      inlineCitation?.file === selectedRow.citation.file &&
+                      inlineCitation?.line === selectedRow.citation.line
+                        ? 'ms-cite-btn--active'
+                        : ''
+                    }`}
+                    onClick={() => void openCitation(selectedRow.citation, sid)}
+                  >
+                    <span className="ms-cite-tag">MD</span>
+                    <span>{selectedRow.citation.label}</span>
+                  </button>
+                </div>
+              </div>
 
-      {subView === 'cards' && paramCards.length > 0 && (
-        <div className="ms-ledger-section" data-testid="modeling-studio-param-cards-view">
-          <div className="ms-panel-head">
-            <span className="ms-ledger-heading">档案要点摘要</span>
-            <input
-              type="text"
-              className="ms-search-input"
-              style={{ width: 180 }}
-              placeholder="搜索主体、规模或要点…"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </div>
-          <div className="ms-table-wrap">
-            <table className="ms-table">
-              <thead>
-                <tr>
-                  <th>主体名称</th>
-                  <th>规模 / 能力</th>
-                  <th>运行范围</th>
-                  <th>核心要点</th>
-                  <th>原文出处</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredParamCards.map((card) => {
-                  const isCited =
-                    inlineCitation?.file === card.citation.file &&
-                    inlineCitation?.line === card.citation.line;
-                  return (
-                    <tr key={card.id} className={isCited ? 'ms-table-row--active' : ''}>
-                      <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>{card.entity_name}</td>
-                      <td className="ms-table-col1">{card.scale}</td>
-                      <td className="ms-table-col1">{card.operating_range}</td>
-                      <td className="ms-table-desc" title={card.summary}>
-                        {card.summary}
-                      </td>
-                      <td style={{ whiteSpace: 'nowrap' }}>
-                        <button
-                          type="button"
-                          className={`ms-cite-btn ${isCited ? 'ms-cite-btn--active' : ''}`}
-                          onClick={() => void previewCitationInline(card.citation, sid)}
-                        >
-                          <span className="ms-cite-tag">MD</span>
-                          <span>{card.citation.label}</span>
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+              <div className="ms-entry-meta">
+                <div className="ms-entry-meta-row">
+                  <span className="ms-entry-meta-label">{mv.ledger_columns[2] || '数据来源 / 类别'}</span>
+                  <span>{selectedRow.col1}</span>
+                </div>
+                <div className="ms-entry-meta-row">
+                  <span className="ms-entry-meta-label">{mv.ledger_columns[3] || '核心说明'}</span>
+                  <span>{selectedRow.col2}</span>
+                </div>
+                <div className="ms-entry-meta-row">
+                  <span className="ms-entry-meta-label">{mv.ledger_columns[4] || '原文出处'}</span>
+                  <span>{selectedRow.col3}</span>
+                </div>
+              </div>
+
+              {(entryRelations.outgoing.length > 0 || entryRelations.incoming.length > 0) && (
+                <div className="ms-entry-relations">
+                  {entryRelations.outgoing.length > 0 && (
+                    <div className="ms-entry-rel-group">
+                      <span className="ms-entry-meta-label">关联到</span>
+                      <div className="ms-field-chips">
+                        {entryRelations.outgoing.map((rel, i) => {
+                          const target = pickRowByName(rel.to);
+                          return (
+                            <button
+                              key={`out-${rel.to}-${i}`}
+                              type="button"
+                              className="ms-field-chip ms-entry-rel-chip"
+                              disabled={!target}
+                              onClick={() => target && setSelectedRowId(target.id)}
+                            >
+                              {rel.label} · {rel.to}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  {entryRelations.incoming.length > 0 && (
+                    <div className="ms-entry-rel-group">
+                      <span className="ms-entry-meta-label">被引用</span>
+                      <div className="ms-field-chips">
+                        {entryRelations.incoming.map((rel, i) => {
+                          const source = pickRowByName(rel.from);
+                          return (
+                            <button
+                              key={`in-${rel.from}-${i}`}
+                              type="button"
+                              className="ms-field-chip ms-entry-rel-chip"
+                              disabled={!source}
+                              onClick={() => source && setSelectedRowId(source.id)}
+                            >
+                              {rel.from} · {rel.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="ms-entry-content" data-testid="modeling-studio-entry-content">
+                {entryLoading ? (
+                  <span className="ms-card-meta">正在读取条目内容…</span>
+                ) : entryError ? (
+                  <span className="ms-card-meta">{entryError}</span>
+                ) : (
+                  <EntryMarkdown content={entryContent} onOpenName={(name) => {
+                    const target = pickRowByName(name);
+                    if (target) setSelectedRowId(target.id);
+                  }} />
+                )}
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -386,159 +1174,6 @@ export function ModelViewTab({ sessionId }: { sessionId: string | null }) {
           </div>
         </div>
       )}
-
-      {subView === 'flow' && (
-        <>
-          {mv.flow_stages.length > 0 && (
-            <div className="ms-flow-box" data-testid="modeling-studio-flow-stages">
-              <div className="ms-flow-legend-row">
-                <span className="ms-card-meta">点击分组可快速筛选下方清单</span>
-                {selectedStageId && (
-                  <button
-                    type="button"
-                    className="ms-link-btn"
-                    onClick={() => setSelectedStageId(null)}
-                  >
-                    显示全部
-                  </button>
-                )}
-              </div>
-
-              <div className="ms-flow-chain">
-                {mv.flow_stages.map((st, idx) => {
-                  const isSelected = selectedStageId === st.id;
-                  const toneClass =
-                    st.kind_key === 'loop'
-                      ? 'ms-flow-node--loop'
-                      : st.kind_key === 'sink'
-                        ? 'ms-flow-node--end'
-                        : 'ms-flow-node--seq';
-                  return (
-                    <Fragment key={st.id}>
-                      <button
-                        type="button"
-                        className={`ms-flow-node ${toneClass} ${isSelected ? 'ms-flow-node--selected' : ''}`}
-                        data-testid="modeling-studio-flow-stage"
-                        data-variant={st.id}
-                        onClick={() => setSelectedStageId(isSelected ? null : st.id)}
-                      >
-                        <div className="ms-flow-node-title">{st.title}</div>
-                        <ul className="ms-flow-node-units">
-                          {st.units.slice(0, 4).map((u) => (
-                            <li key={u}>· {u}</li>
-                          ))}
-                        </ul>
-                        <div className="ms-flow-node-foot">{st.note}</div>
-                      </button>
-                      {idx < mv.flow_stages.length - 1 && (
-                        <span className="ms-flow-arrow" aria-hidden="true">
-                          <ArrowRight size={13} />
-                        </span>
-                      )}
-                    </Fragment>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          <div className="ms-ledger-section">
-            <div className="ms-panel-head">
-              <span className="ms-ledger-heading">{mv.ledger_title}</span>
-              <input
-                type="text"
-                className="ms-search-input"
-                style={{ width: 180 }}
-                placeholder="搜索名称、说明或来源…"
-                value={query}
-                data-testid="modeling-studio-ledger-search"
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </div>
-            <div className="ms-table-wrap">
-              <table className="ms-table" data-testid="modeling-studio-ledger-table">
-                <thead>
-                  <tr>
-                    {mv.ledger_columns.map((col) => (
-                      <th key={col}>{col}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredRows.map((row) => {
-                    const isCited =
-                      inlineCitation?.file === row.citation.file &&
-                      inlineCitation?.line === row.citation.line;
-                    return (
-                      <tr
-                        key={row.id}
-                        className={isCited ? 'ms-table-row--active' : ''}
-                        data-testid="modeling-studio-ledger-row"
-                        data-variant={row.id}
-                      >
-                        <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>{row.name}</td>
-                        <td style={{ whiteSpace: 'nowrap' }}>
-                          <span
-                            className={`ms-stage-pill ${
-                              row.group_tone === 'purple' ? 'ms-stage-pill--purple' : 'ms-stage-pill--blue'
-                            }`}
-                          >
-                            {row.group}
-                          </span>
-                        </td>
-                        <td className="ms-table-col1" title={row.col1}>
-                          {row.col1}
-                        </td>
-                        <td className="ms-table-desc" title={row.col2}>
-                          {row.col2}
-                        </td>
-                        <td style={{ whiteSpace: 'nowrap' }}>
-                          <button
-                            type="button"
-                            className={`ms-cite-btn ${isCited ? 'ms-cite-btn--active' : ''}`}
-                            data-testid="modeling-studio-ledger-cite-btn"
-                            data-variant={row.id}
-                            onClick={() => void previewCitationInline(row.citation, sid)}
-                          >
-                            <span className="ms-cite-tag">MD</span>
-                            <span>{row.citation.label}</span>
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            {inlineCitation && (
-              <div className="ms-inline-cite-bar" data-testid="modeling-studio-inline-citation-bar">
-                <div className="ms-inline-cite-text">
-                  <strong>
-                    原文摘录 · {inlineCitation.label}（第 {inlineCitation.line} 行）：
-                  </strong>
-                  <span>
-                    {inlineLoading
-                      ? '正在读取原文…'
-                      : inlineSnippet
-                        ? `「${inlineSnippet}…」`
-                        : inlineCitation.file.split('/').pop()}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="ms-inline-cite-open"
-                  data-testid="modeling-studio-inline-citation-open-full"
-                  onClick={() => void openCitation(inlineCitation, sid)}
-                >
-                  <span>打开全文</span>
-                  <ExternalLink size={11} />
-                </button>
-              </div>
-            )}
-          </div>
-        </>
-      )}
     </div>
   );
 }
@@ -550,6 +1185,7 @@ export function DiffReviewTab({ sessionId }: { sessionId: string | null }) {
   const busyAction = useModelingStudioStore((s) => s.busyAction);
 
   const dr = state?.diff_review;
+  const canPublish = Boolean(state?.evaluation?.ok) && !state?.evaluation?.needs_reverify;
   const [selectedCommitId, setSelectedCommitId] = useState<string>('');
   const [diffMode, setDiffMode] = useState<'inline' | 'split'>('inline');
 
@@ -746,11 +1382,11 @@ export function DiffReviewTab({ sessionId }: { sessionId: string | null }) {
       </div>
 
       <div className="ms-diff-foot-actions">
-        {state.stage === 'published' ? (
+        {state.published?.action === 'publish' ? (
           <span className="ms-pill ms-pill--success" data-testid="modeling-studio-published-badge">
             <CheckCircle2 size={12} />
             <span>
-              已正式发布 {state.published?.version}（{state.published?.timestamp}）
+              已发布 {state.published.version}（{state.published.timestamp}）
             </span>
           </span>
         ) : (
@@ -768,10 +1404,17 @@ export function DiffReviewTab({ sessionId }: { sessionId: string | null }) {
               type="button"
               className="ms-btn ms-btn--primary"
               disabled={busyAction === 'publish'}
+              title={canPublish ? undefined : '尚未完成全量复验，点击将强制发布当前版本'}
               data-testid="modeling-studio-publish-version-btn"
-              onClick={() => void publishModel(sid, 'publish')}
+              onClick={() => void publishModel(sid, 'publish', { force: !canPublish })}
             >
-              <span>{busyAction === 'publish' ? '正在发布…' : `确认并发布 ${state.target_version}`}</span>
+              <span>
+                {busyAction === 'publish'
+                  ? '正在发布…'
+                  : canPublish
+                    ? `发布 ${state.target_version}`
+                    : `强制发布 ${state.target_version}`}
+              </span>
             </button>
           </>
         )}
@@ -786,6 +1429,7 @@ export function EvalViewTab({ sessionId }: { sessionId: string | null }) {
   const openCitation = useModelingStudioStore((s) => s.openCitation);
   const askModelConsumer = useModelingStudioStore((s) => s.askModelConsumer);
   const runEvolutionFlywheel = useModelingStudioStore((s) => s.runEvolutionFlywheel);
+  const publishModel = useModelingStudioStore((s) => s.publishModel);
   const busyAction = useModelingStudioStore((s) => s.busyAction);
   const askResult = useModelingStudioStore((s) => s.askResult);
   const askLoading = useModelingStudioStore((s) => s.askLoading);
@@ -796,16 +1440,103 @@ export function EvalViewTab({ sessionId }: { sessionId: string | null }) {
   const evalSuite = ev?.eval_suite;
   const flywheel = ev?.flywheel;
 
+  const hasArtifacts = Boolean(
+    state?.workspace_facts?.has_artifacts ||
+      (state?.model_view?.ledger_rows?.length ?? 0) > 0 ||
+      (state?.diff_review?.commits?.length ?? 0) > 0,
+  );
+  const canPublishClean = Boolean(ev?.ok) && !ev?.needs_reverify;
+
   if (!ev) {
     return (
       <div className="ms-panel" data-testid="modeling-studio-tab-eval-empty">
-        <div className="ms-card-meta">模型生成完成后，这里会展示自动质量检查结果、测试题评分与试问验货。</div>
+        <WorkspaceFactsBar sessionId={sid} />
+        <div className="ms-ask-box" data-testid="modeling-studio-consumer-ask-box">
+          <div className="ms-bp-sec-head" style={{ marginBottom: 6 }}>
+            <span>试问模型（只读隔离）</span>
+            {askResult?.elapsed_s !== undefined && (
+              <span className="ms-card-meta">{askResult.elapsed_s.toFixed(1)} 秒</span>
+            )}
+          </div>
+          <div className="ms-ask-row">
+            <input
+              type="text"
+              className="ms-search-input"
+              style={{ flex: 1 }}
+              placeholder="输入业务问题验证当前模型…"
+              value={askInput}
+              data-testid="modeling-studio-consumer-ask-input"
+              onChange={(e) => setAskInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && askInput.trim() && !askLoading) {
+                  void askModelConsumer(sid, askInput);
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="ms-btn ms-btn--primary"
+              disabled={askLoading || !askInput.trim()}
+              data-testid="modeling-studio-consumer-ask-btn"
+              onClick={() => void askModelConsumer(sid, askInput)}
+            >
+              {askLoading ? '查询中…' : '试问'}
+            </button>
+          </div>
+          {askError && <div className="ms-text-danger" style={{ fontSize: 12, marginTop: 6 }}>{askError}</div>}
+          {askResult && (
+            <div className="ms-ask-answer" data-testid="modeling-studio-consumer-ask-result">
+              <div style={{ fontSize: 12.5, lineHeight: 1.65, whiteSpace: 'pre-wrap' }}>{askResult.answer}</div>
+            </div>
+          )}
+        </div>
+        {hasArtifacts && state && state.published?.action !== 'publish' && (
+          <div className="ms-diff-foot-actions" style={{ marginTop: 12 }}>
+            <button
+              type="button"
+              className="ms-btn ms-btn--primary"
+              disabled={busyAction === 'publish'}
+              data-testid="modeling-studio-eval-publish-btn"
+              onClick={() => void publishModel(sid, 'publish', { force: true })}
+            >
+              <span>{busyAction === 'publish' ? '正在发布…' : `强制发布 ${state.target_version}`}</span>
+            </button>
+          </div>
+        )}
       </div>
     );
   }
 
   return (
     <div className="ms-panel" data-testid="modeling-studio-tab-eval">
+      <WorkspaceFactsBar sessionId={sid} />
+      {hasArtifacts && state && (
+        <div className="ms-eval-publish-bar">
+          {state.published?.action === 'publish' ? (
+            <span className="ms-pill ms-pill--success" data-testid="modeling-studio-eval-published-badge">
+              <CheckCircle2 size={12} />
+              <span>已发布 {state.published.version}</span>
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="ms-btn ms-btn--primary"
+              disabled={busyAction === 'publish'}
+              title={canPublishClean ? undefined : '尚未完成全量复验，点击将强制发布当前版本'}
+              data-testid="modeling-studio-eval-publish-btn"
+              onClick={() => void publishModel(sid, 'publish', { force: !canPublishClean })}
+            >
+              <span>
+                {busyAction === 'publish'
+                  ? '正在发布…'
+                  : canPublishClean
+                    ? `发布 ${state.target_version}`
+                    : `强制发布 ${state.target_version}`}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
       <div className="ms-kpi-grid-4">
         {ev.metrics.map((kpi) => (
           <div key={kpi.label} className="ms-kpi-card" data-testid="modeling-studio-eval-kpi" data-variant={kpi.label}>
@@ -832,7 +1563,7 @@ export function EvalViewTab({ sessionId }: { sessionId: string | null }) {
 
       <div className="ms-ask-box" data-testid="modeling-studio-consumer-ask-box">
         <div className="ms-bp-sec-head" style={{ marginBottom: 6 }}>
-          <span>试问模型（隔离只读消费端）</span>
+          <span>试问模型（只读隔离）</span>
           {askResult?.elapsed_s !== undefined && (
             <span className="ms-card-meta">{askResult.elapsed_s.toFixed(1)} 秒</span>
           )}
@@ -1159,6 +1890,177 @@ export function SourceCitationModal({ sessionId }: { sessionId?: string | null }
               <span>{item.text || ' '}</span>
             </div>
           ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+export function ExpertModelsModal({ sessionId }: { sessionId?: string | null }) {
+  const open = useModelingStudioStore((s) => s.expertModelsModalOpen);
+  const payload = useModelingStudioStore((s) => s.expertModels);
+  const loading = useModelingStudioStore((s) => s.expertModelsLoading);
+  const saving = useModelingStudioStore((s) => s.expertModelsSaving);
+  const error = useModelingStudioStore((s) => s.expertModelsError);
+  const saveExpertModels = useModelingStudioStore((s) => s.saveExpertModels);
+  const closeModal = useModelingStudioStore((s) => s.closeExpertModelsModal);
+
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [customExpertId, setCustomExpertId] = useState('');
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    if (!open || !payload) return;
+    const next: Record<string, string> = {};
+    for (const slot of payload.experts) {
+      next[slot.id] = slot.model || '';
+    }
+    setDraft(next);
+    setSavedNotice(false);
+  }, [open, payload]);
+
+  if (!open) return null;
+
+  const baseSlots = payload?.experts || [];
+  const extraIds = Object.keys(draft).filter((id) => !baseSlots.some((s) => s.id === id));
+  const rows = [
+    ...baseSlots,
+    ...extraIds.map((id) => ({ id, label: id, model: draft[id] || '', is_default: false })),
+  ];
+  const modelOptions = payload?.available_models || [];
+
+  const handleAddCustom = () => {
+    const clean = customExpertId.trim().replace(/[^A-Za-z0-9_.-]/g, '_');
+    if (!clean) return;
+    if (!(clean in draft)) {
+      setDraft((prev) => ({ ...prev, [clean]: '' }));
+    }
+    setCustomExpertId('');
+  };
+
+  const handleReset = () => {
+    const cleared: Record<string, string> = {};
+    for (const row of rows) cleared[row.id] = '';
+    setDraft(cleared);
+    setSavedNotice(false);
+  };
+
+  const handleSave = async () => {
+    const res = await saveExpertModels(sessionId || null, draft);
+    if (res?.ok) {
+      setSavedNotice(true);
+    }
+  };
+
+  return (
+    <div
+      className="ms-modal-backdrop"
+      data-testid="modeling-studio-expert-models-modal"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) closeModal();
+      }}
+    >
+      <div className="ms-modal ms-modal--narrow">
+        <div className="ms-modal-head">
+          <div className="ms-card-title">
+            <SlidersHorizontal size={15} />
+            <span>专家模型配置</span>
+          </div>
+          <button
+            type="button"
+            className="ms-chip-remove"
+            aria-label="关闭专家模型配置"
+            data-testid="modeling-studio-expert-models-close"
+            onClick={closeModal}
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        <div className="ms-modal-body ms-models-body">
+          {loading && !payload && <div className="ms-card-meta">正在读取模型列表…</div>}
+          {error && <div className="ms-text-danger" style={{ fontSize: 12, marginBottom: 8 }}>{error}</div>}
+
+          <div className="ms-models-list">
+            {rows.map((slot) => (
+              <div key={slot.id} className="ms-models-row" data-testid="modeling-studio-expert-model-row" data-variant={slot.id}>
+                <div className="ms-models-name">
+                  <span>{slot.label}</span>
+                  <span className="ms-card-meta">{slot.id}</span>
+                </div>
+                <select
+                  className="ms-models-select"
+                  value={draft[slot.id] ?? ''}
+                  data-testid={`modeling-studio-expert-model-select-${slot.id}`}
+                  onChange={(e) => {
+                    setDraft((prev) => ({ ...prev, [slot.id]: e.target.value }));
+                    setSavedNotice(false);
+                  }}
+                >
+                  <option value="">跟随全局默认</option>
+                  {modelOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.name}
+                      {opt.provider ? ` (${opt.provider})` : ''}
+                    </option>
+                  ))}
+                  {draft[slot.id] && !modelOptions.some((o) => o.id === draft[slot.id]) && (
+                    <option value={draft[slot.id]}>{draft[slot.id]}</option>
+                  )}
+                </select>
+              </div>
+            ))}
+          </div>
+
+          <div className="ms-models-add-row">
+            <input
+              type="text"
+              className="ms-search-input"
+              style={{ flex: 1 }}
+              placeholder="新增自定义专家 ID（如 solver_expert）"
+              value={customExpertId}
+              data-testid="modeling-studio-expert-model-custom-input"
+              onChange={(e) => setCustomExpertId(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleAddCustom();
+              }}
+            />
+            <button
+              type="button"
+              className="ms-btn"
+              disabled={!customExpertId.trim()}
+              data-testid="modeling-studio-expert-model-custom-add"
+              onClick={handleAddCustom}
+            >
+              <Plus size={12} />
+              <span>添加</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="ms-modal-foot">
+          <button
+            type="button"
+            className="ms-btn"
+            disabled={saving}
+            data-testid="modeling-studio-expert-models-reset"
+            onClick={handleReset}
+          >
+            全部跟随默认
+          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {savedNotice && <span className="ms-pill ms-pill--success">已保存</span>}
+            <button
+              type="button"
+              className="ms-btn ms-btn--primary"
+              disabled={saving}
+              data-testid="modeling-studio-expert-models-save"
+              onClick={() => void handleSave()}
+            >
+              {saving ? '保存中…' : '保存'}
+            </button>
+          </div>
         </div>
       </div>
     </div>

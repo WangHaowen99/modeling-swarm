@@ -29,6 +29,61 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
+_BAD_FILENAME_RE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
+_ARROW_CHARS = str.maketrans({"↔": "-", "→": "-", "：": "-", "＝": "-"})
+
+
+def sanitize_artifact_name(raw: str, *, max_len: int = 48) -> str:
+    """Normalize an LLM-proposed artifact name into a safe cross-platform file stem.
+
+    Replaces characters that are invalid on Windows (\\ / : * ? " < > | and newlines)
+    - a colon would silently turn the .md file into an NTFS alternate data stream and a
+    slash would create nested directories - collapses whitespace, and caps the length.
+    """
+    s = str(raw or "").replace("\n", " ").translate(_ARROW_CHARS)
+    s = _BAD_FILENAME_RE.sub("-", s)
+    s = re.sub(r"\s+", " ", s).strip(" .-")
+    s = re.sub(r"-{2,}", "-", s)
+    if len(s) > max_len:
+        s = s[:max_len].rstrip(" .-")
+    return s
+
+
+def resolve_table_data_source(item: dict[str, Any], tables: dict[str, Any]) -> str:
+    """Return the real table name for a physical-table object spec, or '' if none matches."""
+    if not tables:
+        return ""
+    low = {str(t).lower(): str(t) for t in tables}
+    candidates: list[str] = []
+    for k in ("data_source", "source_table", "table"):
+        val = str(item.get(k) or "").strip()
+        if val:
+            candidates.append(val)
+    raw_tables = item.get("tables") or item.get("source_tables")
+    if isinstance(raw_tables, list):
+        for t in raw_tables:
+            val = str(t or "").strip()
+            if val:
+                candidates.append(val)
+    for cand in candidates:
+        if cand in tables:
+            return cand
+        if cand.lower() in low:
+            return low[cand.lower()]
+    name = str(item.get("name") or "").strip()
+    if name in tables:
+        return name
+    if name.lower() in low:
+        return low[name.lower()]
+    norm = lambda v: re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", str(v).lower())
+    key = norm(name)
+    if key:
+        for t in tables:
+            if norm(t) == key:
+                return str(t)
+    return ""
+
+
 def freeze_symbol_table(
     workspace: Path,
     blueprint: dict[str, Any],
@@ -39,6 +94,7 @@ def freeze_symbol_table(
     symbols: dict[str, dict[str, Any]] = {}
     by_kind: dict[str, list[str]] = {"object": [], "operation": [], "rule": [], "metric": []}
 
+    tables = schema_profile.get("tables") or {}
     for kind in ("object", "operation", "rule", "metric"):
         key = f"{kind}s"
         for item in blueprint.get(key) or []:
@@ -46,16 +102,21 @@ def freeze_symbol_table(
                 item = {"name": item}
             if not isinstance(item, dict):
                 continue
-            name = str(item.get("name") or "").strip()
+            name = sanitize_artifact_name(str(item.get("name") or ""))
             if not name or name in symbols:
                 continue
+            data_source = str(item.get("data_source") or "")
+            if kind == "object":
+                resolved = resolve_table_data_source({"name": name, "data_source": data_source}, tables)
+                if resolved:
+                    data_source = resolved
             rel = f"ontology/{kind}/{name}.md"
             symbols[name] = {
                 "name": name,
                 "kind": kind,
                 "path": rel,
                 "aliases": item.get("aliases") or [],
-                "data_source": str(item.get("data_source") or ""),
+                "data_source": data_source,
                 "group": str(item.get("group") or ""),
             }
             by_kind[kind].append(name)

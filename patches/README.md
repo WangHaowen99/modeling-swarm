@@ -26,8 +26,12 @@ git apply /path/to/modeling-swarm/patches/jiuwenswarm/0001-modeling-studio-web-h
 
 # 2. 复制扩展、专家团与测试文件
 cp -R /path/to/modeling-swarm/extensions/modeling_studio jiuwenswarm/extensions/modeling_studio
-cp -R /path/to/modeling-swarm/agent_groups/modeling_team \
+cp -R /path/to/modeling-swarm/agents/agent_groups/modeling_team \
       jiuwenswarm/resources/agent/workspace/plugins/agent_groups/modeling_team
+cp -R /path/to/modeling-swarm/agents/agent_templates/* \
+      jiuwenswarm/resources/agent/workspace/plugins/agent_templates/
+cp -R /path/to/modeling-swarm/skills/modeling-approach \
+      jiuwenswarm/resources/agent/workspace/skills/modeling-approach
 cp /path/to/modeling-swarm/tests/test_modeling_studio.py tests/unit_tests/extensions/
 cp /path/to/modeling-swarm/tests/verify_modeling_studio_bundle.py scripts/
 

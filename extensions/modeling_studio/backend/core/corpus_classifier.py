@@ -78,6 +78,10 @@ def _extract_doc_structure(path: Path) -> dict[str, Any]:
     max_single_level_headings = max(h_level_counts.values()) if h_level_counts else 0
     non_empty = max(1, sum(1 for ln in lines if ln.strip()))
 
+    # Shallowest heading level titles (reveals multi-product/multi-entity structure without H3 noise)
+    min_lvl = min((h["level"] for h in headings), default=0)
+    top_level_titles = [h["title"] for h in headings if h["level"] == min_lvl] if min_lvl else []
+
     # Extract concise preview (first 500 non-empty chars)
     preview = "\n".join(ln.strip() for ln in lines if ln.strip())[:500]
     return {
@@ -88,6 +92,8 @@ def _extract_doc_structure(path: Path) -> dict[str, Any]:
         "lines": len(lines),
         "non_empty_lines": non_empty,
         "heading_count": len(headings),
+        "top_level_heading_count": len(top_level_titles),
+        "top_level_headings": top_level_titles[:20],
         "headings_sample": headings[:18],
         "h12_tokens": h12_tokens,
         "h_level_counts": dict(h_level_counts),
@@ -232,18 +238,30 @@ def analyze_corpus_stage0(
         if d["toc_dot_line_ratio"] >= 0.45 or d["chars"] < 120:
             role = "noise_or_reference"
             reason = f"high_toc_or_tiny (toc_ratio={d['toc_dot_line_ratio']}, chars={d['chars']})"
-        elif cid is not None and csize >= 3 and tbl_hits == 0:
-            # Member of >=3-file structurally isomorphic TOC cluster AND does not act as cross-table schema/backbone doc
-            role = "entity_dossier_cluster"
-            reason = (
-                f"isomorphic_toc_cluster={cid} (size={csize}, max_toc_sim={max_sim[i]:.2f}), "
-                f"schema_tbl_hits={tbl_hits}, ent_hhi={hhi:.2f}"
-            )
-        elif d["repeated_subheading_instances"] >= 30 or d["max_single_level_headings"] >= 45:
+        elif (
+            d["repeated_subheading_instances"] >= 15
+            or d["max_single_level_headings"] >= 45
+            or (d.get("top_level_heading_count", 0) >= 3 and d["repeated_subheading_instances"] >= 6)
+        ):
+            # Multi-entity repeating catalog inside a single file must be detected BEFORE cross-file TOC clustering
             role = "inline_catalog"
             reason = (
-                f"intra_file_repeating_sections (repeated_templates={d['repeated_subheading_instances']}, "
+                f"intra_file_repeating_sections (top_headings={d.get('top_level_heading_count', 0)}, "
+                f"repeated_templates={d['repeated_subheading_instances']}, "
                 f"max_level_headings={d['max_single_level_headings']})"
+            )
+        elif (
+            cid is not None
+            and csize >= 3
+            and tbl_hits == 0
+            and d.get("top_level_heading_count", 0) <= 2
+            and d["bytes"] >= 16000
+        ):
+            # Long single-entity dossier in an isomorphic cluster (>=16KB each; short specs stay global_backbone)
+            role = "entity_dossier_cluster"
+            reason = (
+                f"isomorphic_toc_cluster={cid} (size={csize}, max_toc_sim={max_sim[i]:.2f}, bytes={d['bytes']}), "
+                f"schema_tbl_hits={tbl_hits}, ent_hhi={hhi:.2f}"
             )
         else:
             role = "global_backbone"

@@ -150,6 +150,17 @@ CONTEXT_ADJUDICATE_SYSTEM = """你是知识建模 Reduce 阶段的【业务场�
 }"""
 
 
+
+def _safe_line_int(val: Any, default: int = 1) -> int:
+    """Safely parse LLM line numbers such as 12, '12', 'L12', or 'L12-L20'."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return max(1, val)
+    if val is None:
+        return max(1, int(default))
+    m = re.search(r"\d+", str(val))
+    return max(1, int(m.group(0))) if m else max(1, int(default))
+
+
 def validate_no_runtime_binding_data(value: Any) -> None:
     """Reject runtime-binding keys inside declarative package instances or mappings."""
     if isinstance(value, Mapping):
@@ -321,21 +332,44 @@ def _select_catalog_chunks(workspace: Path, *, include_all_if_none: bool = True)
 
     route_path = workspace / ".modeling-state" / "corpus_route.json"
     catalog_docs: set[str] = set()
+    backbone_docs: set[str] = set()
     skip_docs: set[str] = set()
+
+    def _collect_doc_names(entry: Any) -> set[str]:
+        if isinstance(entry, str):
+            val = entry.strip()
+            return {val, Path(val).name} if val else set()
+        if isinstance(entry, dict):
+            out: set[str] = set()
+            for k in ("file", "file_name", "text_file", "source_file"):
+                val = str(entry.get(k) or "").strip()
+                if val:
+                    out.add(val)
+                    out.add(Path(val).name)
+            return out
+        return set()
+
     if route_path.is_file():
         try:
             cr = json.loads(route_path.read_text(encoding="utf-8"))
+            for d in cr.get("inline_catalog_docs") or []:
+                catalog_docs.update(_collect_doc_names(d))
+            for d in cr.get("global_backbone_docs") or []:
+                backbone_docs.update(_collect_doc_names(d))
+            for key in ("noise_docs", "entity_dossier_docs"):
+                for d in cr.get(key) or []:
+                    skip_docs.update(_collect_doc_names(d))
             for d in cr.get("documents") or []:
+                if not isinstance(d, dict):
+                    continue
                 role = str(d.get("role") or "")
-                names = {
-                    str(d.get("file_name") or ""),
-                    str(d.get("text_file") or ""),
-                    Path(str(d.get("text_file") or "")).name,
-                }
+                names = _collect_doc_names(d)
                 if role == "inline_catalog":
-                    catalog_docs.update(n for n in names if n)
+                    catalog_docs.update(names)
+                elif role == "global_backbone":
+                    backbone_docs.update(names)
                 elif role in ("noise_or_reference", "entity_dossier_cluster"):
-                    skip_docs.update(n for n in names if n)
+                    skip_docs.update(names)
         except Exception:
             pass
 
@@ -344,25 +378,36 @@ def _select_catalog_chunks(workspace: Path, *, include_all_if_none: bool = True)
         src = str(ch.get("source_file") or "")
         return bool({f, Path(f).name, src, Path(src).name} & target_set)
 
+    # Prefer business docs over raw DB schema docs for ABox business instance extraction
+    non_schema_chunks = [ch for ch in all_chunks if "/schema/" not in str(ch.get("file") or "")]
+    pool = non_schema_chunks if non_schema_chunks else all_chunks
+
     if catalog_docs:
-        selected = [ch for ch in all_chunks if _chunk_matches(ch, catalog_docs)]
+        selected = [ch for ch in pool if _chunk_matches(ch, catalog_docs)]
+        # Also include non-schema global_backbone product docs when total pool is compact (<= 25 chunks)
+        if backbone_docs and len(pool) <= 25:
+            seen_ids = {ch.get("chunk_id") for ch in selected}
+            for ch in pool:
+                if ch.get("chunk_id") not in seen_ids and _chunk_matches(ch, backbone_docs) and not _chunk_matches(ch, skip_docs):
+                    selected.append(ch)
+                    seen_ids.add(ch.get("chunk_id"))
         if selected:
             return selected
 
     if not include_all_if_none:
         return []
-    return [ch for ch in all_chunks if not _chunk_matches(ch, skip_docs)]
+    return [ch for ch in pool if not _chunk_matches(ch, skip_docs)]
 
 
 def _merge_provenance(existing: dict[str, Any] | None, new_anchor: dict[str, Any]) -> dict[str, Any]:
     anchors = list((existing or {}).get("anchors") or [])
     key = (
         str(new_anchor.get("file") or ""),
-        int(new_anchor.get("line_start") or 1),
-        int(new_anchor.get("line_end") or 1),
+        _safe_line_int(new_anchor.get("line_start"), 1),
+        _safe_line_int(new_anchor.get("line_end"), 1),
     )
     seen = {
-        (str(a.get("file") or ""), int(a.get("line_start") or 1), int(a.get("line_end") or 1))
+        (str(a.get("file") or ""), _safe_line_int(a.get("line_start"), 1), _safe_line_int(a.get("line_end"), 1))
         for a in anchors
         if isinstance(a, dict)
     }
@@ -387,8 +432,8 @@ def _reduce_raw_extractions(
     for ch, payload in raw_results:
         anchor = {
             "file": str(ch.get("file") or ""),
-            "line_start": int(ch.get("start_line") or ch.get("line_start") or 1),
-            "line_end": int(ch.get("end_line") or ch.get("line_end") or ch.get("start_line") or 1),
+            "line_start": _safe_line_int(ch.get("start_line") or ch.get("line_start"), 1),
+            "line_end": _safe_line_int(ch.get("end_line") or ch.get("line_end") or ch.get("start_line"), 1),
         }
         for it in payload.get("items") or []:
             if not isinstance(it, dict):
@@ -1291,7 +1336,7 @@ def extract_and_build_abox_concurrent(
         return {"ok": False, "error": "工作区中未找到可用于抽取业务实例的文档切片。"}
 
     owns_llm = llm is None
-    client = llm or SessionLLMClient(session_id=session_id, cancel_event=cancel_event)
+    client = llm or SessionLLMClient.for_expert(session_id, 'model_architect', cancel_event=cancel_event)
 
     try:
         # 1. Concurrent chunk extraction
@@ -1300,10 +1345,10 @@ def extract_and_build_abox_concurrent(
         update_progress(
             ws,
             phase="stage2_abox_extract",
-            label="正在并发抽取业务实例与场景关系",
+            label="正在并行提取业务实例与场景关系",
             done=0,
             total=len(chunks),
-            detail=f"共 {len(chunks)} 段正文（{concurrency} 路并发）",
+            detail=f"共 {len(chunks)} 段正文（{concurrency} 路并行）",
             running=True,
             elapsed_s=0.0,
             concurrency=concurrency,
@@ -1358,15 +1403,15 @@ def extract_and_build_abox_concurrent(
         def _extract_chunk(ch: dict[str, Any]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
             nonlocal done_count
             rel_f = str(ch.get("file") or "")
-            ls = int(ch.get("start_line") or ch.get("line_start") or 1)
-            le = int(ch.get("end_line") or ch.get("line_end") or ls)
+            ls = _safe_line_int(ch.get("start_line") or ch.get("line_start"), 1)
+            le = _safe_line_int(ch.get("end_line") or ch.get("line_end"), ls)
             sub_results = _extract_range(rel_f, ls, le, depth=0)
             with done_lock:
                 done_count += 1
                 update_progress(
                     ws,
                     phase="stage2_abox_extract",
-                    label="正在并发抽取业务实例与场景关系",
+                    label="正在并行提取业务实例与场景关系",
                     done=done_count,
                     total=len(chunks),
                     detail=f"已完成 {done_count}/{len(chunks)} 段",

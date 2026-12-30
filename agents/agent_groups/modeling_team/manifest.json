@@ -1,0 +1,33 @@
+{
+  "package_type": "agent_group",
+  "name": "modeling_team",
+  "display_name": {
+    "zh": "建模专家团",
+    "en": "Modeling Experts"
+  },
+  "description": "面向任意业务资料的默认建模专家团（可直接在专家管理中增删成员、替换角色或编辑建模思路 Skill）。",
+  "display_description": {
+    "zh": "面向任意业务资料的默认建模专家团，支持灵活增删专家与自定义建模思路。",
+    "en": "Default domain-agnostic modeling expert group with customizable members and editable approach skill."
+  },
+  "instruction": "围绕用户上传的真实资料与建模目标灵活协作。参考已挂载的 modeling-approach 技能按需组织探查、研读、建模、计算、复核与盲测验证，不编造数据、不覆盖原始资料，面向业务用户使用清晰通俗的中文表达。",
+  "tags": [
+    {
+      "zh": "建模工作室",
+      "en": "modeling-studio"
+    }
+  ],
+  "agents": [
+    "leader",
+    "data_explorer",
+    "spec_reader",
+    "model_architect",
+    "compute_engineer",
+    "review_auditor",
+    "result_verifier",
+    "model_consumer"
+  ],
+  "skills": [
+    "modeling-approach"
+  ]
+}

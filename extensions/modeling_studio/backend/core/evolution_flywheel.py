@@ -85,6 +85,17 @@ FLYWHEEL_HISTORY_FILE = "flywheel_history.json"
 # ---------------------------------------------------------------------------
 
 
+
+def _safe_line_int(val: Any, default: int = 1) -> int:
+    """Safely parse LLM line numbers such as 12, '12', 'L12', or 'L12-L20'."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return max(1, val)
+    if val is None:
+        return max(1, int(default))
+    m = re.search(r"\d+", str(val))
+    return max(1, int(m.group(0))) if m else max(1, int(default))
+
+
 def save_dev_eval_suite(
     workspace: Path,
     cases: list[dict[str, Any]],
@@ -1119,7 +1130,7 @@ def run_compute_flywheel(
         return {"ok": False, "error": "Dev 测试题列表为空。"}
 
     owns_llm = llm is None
-    client = llm or SessionLLMClient(session_id=session_id, cancel_event=cancel_event)
+    client = llm or SessionLLMClient.for_expert(session_id, 'compute_engineer', cancel_event=cancel_event)
 
     # Auto-compile raw text `{question, groundTruth}` cases into structured `{params, expected}` once
     norm_cases = compile_text_cases_for_compute(
@@ -1180,7 +1191,7 @@ def run_compute_flywheel(
     update_progress(
         ws,
         phase="stage5_flywheel",
-        label="Stage 5 自动优化飞轮运行中",
+        label="自动优化飞轮运行中",
         done=0,
         total=max(planned_budget, 1),
         detail=f"基线开发集综合分 {base_eval['composite_score']:.1%}（共 {len(stages)} 个模块）",
@@ -1409,7 +1420,7 @@ def run_compute_flywheel(
                     update_progress(
                         ws,
                         phase="stage5_flywheel",
-                        label="Stage 5 自动优化飞轮运行中",
+                        label="自动优化飞轮运行中",
                         done=total_attempts,
                         total=max(planned_budget, total_attempts),
                         detail=(
@@ -1457,7 +1468,7 @@ def run_compute_flywheel(
     update_progress(
         ws,
         phase="stage5_flywheel",
-        label="Stage 5 自动优化飞轮已完成",
+        label="自动优化飞轮已完成",
         done=total_attempts,
         total=max(total_attempts, 1),
         detail=(
@@ -1711,8 +1722,8 @@ def _apply_abox_enrichment_in_workspace(
             "core_features": [str(f).strip() for f in feats if str(f).strip()][:8],
             "applicable_contexts": [str(c).strip() for c in (ni.get("applicable_contexts") or []) if str(c).strip()][:8],
             "source_file": src,
-            "line_start": int(ni.get("line_start") or 1),
-            "line_end": int(ni.get("line_end") or 1),
+            "line_start": _safe_line_int(ni.get("line_start"), 1),
+            "line_end": _safe_line_int(ni.get("line_end"), 1),
         }
         items.append(rec)
         item_by_name[nm.lower()] = rec
@@ -1735,8 +1746,8 @@ def _apply_abox_enrichment_in_workspace(
             "keywords": [str(k).strip() for k in (nc.get("keywords") or []) if str(k).strip()][:10],
             "pain_points": [str(nc.get("summary") or nm)[:300]],
             "source_file": str(nc.get("source_file") or ""),
-            "line_start": int(nc.get("line_start") or 1),
-            "line_end": int(nc.get("line_end") or 1),
+            "line_start": _safe_line_int(nc.get("line_start"), 1),
+            "line_end": _safe_line_int(nc.get("line_end"), 1),
         }
         ctxs.append(rec)
         ctx_by_name[nm.lower()] = rec
@@ -1773,8 +1784,8 @@ def _apply_abox_enrichment_in_workspace(
                 "keywords": [cnm],
                 "pain_points": [str(nr.get("rationale") or cnm)[:300]],
                 "source_file": str(nr.get("source_file") or ""),
-                "line_start": int(nr.get("line_start") or 1),
-                "line_end": int(nr.get("line_end") or 1),
+                "line_start": _safe_line_int(nr.get("line_start"), 1),
+                "line_end": _safe_line_int(nr.get("line_end"), 1),
             }
             ctxs.append(ct)
             ctx_by_name[cnm.lower()] = ct
@@ -1793,8 +1804,8 @@ def _apply_abox_enrichment_in_workspace(
             "tier": tier,
             "rationale": str(nr.get("rationale") or "")[:300],
             "source_file": str(nr.get("source_file") or it.get("source_file") or ""),
-            "line_start": int(nr.get("line_start") or it.get("line_start") or 1),
-            "line_end": int(nr.get("line_end") or it.get("line_end") or 1),
+            "line_start": _safe_line_int(nr.get("line_start") or it.get("line_start"), 1),
+            "line_end": _safe_line_int(nr.get("line_end") or it.get("line_end"), 1),
         })
         existing_rel_keys.add(rk)
         changes += 1
@@ -1866,7 +1877,7 @@ def run_qa_flywheel(
     case_by_id = {c["id"]: c for c in norm_cases}
 
     owns_llm = llm is None
-    client = llm or SessionLLMClient(session_id=session_id, cancel_event=cancel_event)
+    client = llm or SessionLLMClient.for_expert(session_id, 'model_architect', cancel_event=cancel_event)
 
     def _eval_subset(target_ws: Path, subset: list[dict[str, Any]], *, use_cache: bool) -> dict[str, Any]:
         ans = batch_answer_cases(
@@ -1893,7 +1904,7 @@ def run_qa_flywheel(
     update_progress(
         ws,
         phase="stage5_flywheel",
-        label="Stage 5 问答飞轮 · 基线摸底",
+        label="问答飞轮 · 基线摸底",
         done=0,
         total=max(1, int(max_rounds)),
         detail=f"正在对 {len(norm_cases)} 道开发题建立基线",
@@ -2182,7 +2193,7 @@ def run_qa_flywheel(
             update_progress(
                 ws,
                 phase="stage5_flywheel",
-                label="Stage 5 问答飞轮运行中",
+                label="问答飞轮运行中",
                 done=rnd,
                 total=max(1, int(max_rounds)),
                 detail=(
@@ -2204,7 +2215,7 @@ def run_qa_flywheel(
     update_progress(
         ws,
         phase="stage5_flywheel",
-        label="Stage 5 问答飞轮已完成",
+        label="问答飞轮已完成",
         done=len(rounds),
         total=max(len(rounds), 1),
         detail=(

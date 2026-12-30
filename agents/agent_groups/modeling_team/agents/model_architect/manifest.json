@@ -1,0 +1,37 @@
+{
+  "package_type": "agent_template",
+  "name": "model_architect",
+  "display_name": {
+    "zh": "模型架构师",
+    "en": "Model Architect"
+  },
+  "description": "负责设计业务对象、操作、规则与指标结构，批量或单文件编写与修复模型文档及结构化业务实例。",
+  "display_description": {
+    "zh": "负责设计业务对象、操作、规则与指标结构，批量或单文件编写与修复模型文档及结构化业务实例。",
+    "en": "负责设计业务对象、操作、规则与指标结构，批量或单文件编写与修复模型文档及结构化业务实例。"
+  },
+  "persona": {
+    "dir": "./persona"
+  },
+  "mcps": [
+    {
+      "connector": "modeling-author"
+    },
+    {
+      "connector": "modeling-evidence"
+    },
+    {
+      "connector": "modeling-consume"
+    }
+  ],
+  "skills": [],
+  "tags": [
+    {
+      "zh": "建模工作室",
+      "en": "modeling-studio"
+    }
+  ],
+  "metadata": {
+    "domain": "modeling-studio"
+  }
+}

@@ -60,6 +60,17 @@ BLIND_JUDGE_SYSTEM = """你是严格、客观的独立业务评测裁判。
 }"""
 
 
+
+def _safe_line_int(val: Any, default: int = 1) -> int:
+    """Safely parse LLM line numbers such as 12, '12', 'L12', or 'L12-L20'."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return max(1, val)
+    if val is None:
+        return max(1, int(default))
+    m = re.search(r"\d+", str(val))
+    return max(1, int(m.group(0))) if m else max(1, int(default))
+
+
 def compute_model_digest(workspace: Path) -> str:
     """Deterministic SHA-256 over published/generated model artifacts only (excludes raw source text)."""
     ws = Path(workspace).resolve()
@@ -370,7 +381,7 @@ def _execute_consumer_tool(
                 citations.append({
                     "label": f"{inst.get('name')} · 第{a.get('line_start', 1)}行",
                     "file": str(a.get("file") or ""),
-                    "line": int(a.get("line_start") or 1),
+                    "line": _safe_line_int(a.get("line_start"), 1),
                 })
         return json.dumps({"count": len(insts), "instances": insts}, ensure_ascii=False)[:9000], citations
 
@@ -491,7 +502,7 @@ def answer_single_case_isolated(
     dedup_cits: list[dict[str, Any]] = []
     seen_cit: set[tuple[str, int]] = set()
     for c in citations:
-        k = (str(c.get("file") or ""), int(c.get("line") or 1))
+        k = (str(c.get("file") or ""), _safe_line_int(c.get("line"), 1))
         if k[0] and k not in seen_cit:
             seen_cit.add(k)
             dedup_cits.append(c)
@@ -518,7 +529,7 @@ def ask_model_consumer(
 ) -> dict[str, Any]:
     """Interactive single-question ask backed by the exact same isolated read-only consumer."""
     owns_llm = llm is None
-    client = llm or SessionLLMClient(session_id=session_id)
+    client = llm or SessionLLMClient.for_expert(session_id, 'model_consumer')
     try:
         res = answer_single_case_isolated(workspace, question, llm=client, max_steps=max_steps)
         res["llm_usage"] = client.summary()
@@ -559,13 +570,16 @@ def normalize_eval_cases(raw: Any) -> list[dict[str, Any]]:
         elif isinstance(c, dict):
             cid = str(c.get("id") or c.get("case_id") or c.get("question_id") or f"Q-{idx:02d}")
             q = str(c.get("question") or c.get("prompt") or c.get("query") or "").strip()
-            ref = str(
+            raw_ref = (
                 c.get("reference")
                 or c.get("reference_answer")
+                or c.get("ground_truth")
                 or c.get("groundTruth")
                 or c.get("expected_answer")
+                or (c.get("expected") if isinstance(c.get("expected"), str) else "")
                 or ""
-            ).strip()
+            )
+            ref = str(raw_ref).strip()
             entry: dict[str, Any] = {
                 "id": cid,
                 "question": q,
@@ -667,7 +681,7 @@ def batch_answer_cases(
 
     # Isolated Read-Only Consumer Agent path with shared KV Prefix Cache & adaptive concurrency
     owns_llm = llm is None
-    client = llm or SessionLLMClient(session_id=session_id, cancel_event=cancel_event)
+    client = llm or SessionLLMClient.for_expert(session_id, 'model_consumer', cancel_event=cancel_event)
     abox = ABoxQueryEngine(ws)
     sys_prompt = build_consumer_static_system_prompt(ws)
 
@@ -679,7 +693,7 @@ def batch_answer_cases(
         label="消费专家正在独立作答测试题",
         done=0,
         total=len(target_cases),
-        detail=f"共 {len(target_cases)} 题（{min(concurrency, len(target_cases))} 路并发 · 原文物理隔离）",
+        detail=f"共 {len(target_cases)} 题（{min(concurrency, len(target_cases))} 路并行 · 与原文隔离）",
         running=True,
         elapsed_s=0.0,
         concurrency=min(concurrency, len(target_cases)),
@@ -908,13 +922,13 @@ def grade_eval_answers(
             graded_by_id[a["id"]] = _grade_numeric_case(a)
     else:
         owns_llm = llm is None
-        client = llm or SessionLLMClient(session_id=session_id, cancel_event=cancel_event)
+        client = llm or SessionLLMClient.for_expert(session_id, 'result_verifier', cancel_event=cancel_event)
         done_count = 0
         done_lock = threading.Lock()
         update_progress(
             ws,
             phase="eval_grading",
-            label="评测专家正在独立批卷",
+            label="结果核验员正在独立评分",
             done=0,
             total=len(answers),
             detail=f"共 {len(answers)} 份答卷",
@@ -989,7 +1003,7 @@ def grade_eval_answers(
                     update_progress(
                         ws,
                         phase="eval_grading",
-                        label="评测专家正在独立批卷",
+                        label="结果核验员正在独立评分",
                         done=done_count,
                         total=len(answers),
                         detail=f"已批阅 {done_count}/{len(answers)} 题",

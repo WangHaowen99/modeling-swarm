@@ -1,0 +1,37 @@
+{
+  "package_type": "agent_template",
+  "name": "compute_engineer",
+  "display_name": {
+    "zh": "计算工程师",
+    "en": "Compute Engineer"
+  },
+  "description": "负责把业务资料中的定量公式、规则运算与上下游流向拆解为可试算验真的计算步骤，并执行小步调优。",
+  "display_description": {
+    "zh": "负责把业务资料中的定量公式、规则运算与上下游流向拆解为可试算验真的计算步骤，并执行小步调优。",
+    "en": "负责把业务资料中的定量公式、规则运算与上下游流向拆解为可试算验真的计算步骤，并执行小步调优。"
+  },
+  "persona": {
+    "dir": "./persona"
+  },
+  "mcps": [
+    {
+      "connector": "modeling-author"
+    },
+    {
+      "connector": "modeling-evidence"
+    },
+    {
+      "connector": "modeling-consume"
+    }
+  ],
+  "skills": [],
+  "tags": [
+    {
+      "zh": "建模工作室",
+      "en": "modeling-studio"
+    }
+  ],
+  "metadata": {
+    "domain": "modeling-studio"
+  }
+}

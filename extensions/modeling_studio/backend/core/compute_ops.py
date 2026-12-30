@@ -123,10 +123,11 @@ def _collect_compute_rules_context(workspace: Path) -> str:
     if route_path.is_file():
         try:
             cr = json.loads(route_path.read_text(encoding="utf-8"))
-            for d in cr.get("global_backbone_docs") or []:
-                rel = str(d.get("file") or d.get("text_file") or "")
-                if rel:
-                    backbone_files.append(rel)
+            for key in ("global_backbone_docs", "inline_catalog_docs"):
+                for d in cr.get(key) or []:
+                    rel = d.strip() if isinstance(d, str) else str(d.get("file") or d.get("text_file") or "")
+                    if rel and rel not in backbone_files:
+                        backbone_files.append(rel)
             if not backbone_files:
                 for d in cr.get("documents") or []:
                     if d.get("role") == "global_backbone" and (d.get("file") or d.get("text_file")):
@@ -251,15 +252,15 @@ def generate_compute_unit_from_plan(
     rules_ctx = _collect_compute_rules_context(ws)
 
     owns_llm = llm is None
-    client = llm or SessionLLMClient(session_id=session_id, cancel_event=cancel_event)
+    client = llm or SessionLLMClient.for_expert(session_id, 'compute_engineer', cancel_event=cancel_event)
 
     update_progress(
         ws,
         phase="stage2_compute_generate",
-        label=f"正在生成模块化计算单元（{safe_unit}）",
+        label=f"正在生成计算步骤（{safe_unit}）",
         done=0,
         total=max_repair_rounds + 2,
-        detail=f"共 {len(plan.get('modules') or [])} 个拓扑模块",
+        detail=f"共 {len(plan.get('modules') or [])} 个计算步骤",
         running=True,
         elapsed_s=0.0,
         concurrency=1,
@@ -272,6 +273,12 @@ def generate_compute_unit_from_plan(
             f"【SQLite 只读数据库表结构与真实样本行】\n{schema_ctx}\n\n"
             f"【业务规则与本体定义】\n{rules_ctx}\n"
         )
+        if isinstance(smoke_params, dict) and smoke_params:
+            user_prompt += (
+                "\n【约定调用入参示例（smoke_params，请在 solve.py 与各 stage 中精确支持这些入参键名与含义）】\n"
+                + json.dumps(smoke_params, ensure_ascii=False, indent=2)
+                + "\n"
+            )
         if extra_requirements.strip():
             user_prompt += f"\n【附加计算要求与输入/输出约定】\n{extra_requirements.strip()}\n"
 
@@ -335,10 +342,10 @@ def generate_compute_unit_from_plan(
             update_progress(
                 ws,
                 phase="stage2_compute_repair",
-                label=f"正在自动修复计算模块冒烟问题（第 {r_idx} 轮）",
+                label=f"正在自动修复计算步骤试算问题（第 {r_idx} 轮）",
                 done=r_idx,
                 total=max_repair_rounds + 2,
-                detail=str(verify_res.get("error") or "反作弊/合约修复")[:80],
+                detail=str(verify_res.get("error") or "防作弊/合约修复")[:80],
                 running=True,
                 elapsed_s=round(time.perf_counter() - t0, 1),
                 concurrency=1,
@@ -403,10 +410,10 @@ def generate_compute_unit_from_plan(
         update_progress(
             ws,
             phase="stage2_compute_done",
-            label="模块化计算单元构建完成" if meta["ok"] else "计算单元构建完成（存在待修复项）",
+            label="计算步骤构建完成" if meta["ok"] else "计算步骤构建完成（存在待修复项）",
             done=max_repair_rounds + 2,
             total=max_repair_rounds + 2,
-            detail=f"{len(plan.get('modules') or [])} 个模块 · 冒烟{'通过' if verify_res.get('ok') else '未通过'}",
+            detail=f"{len(plan.get('modules') or [])} 个计算步骤 · 试算{'通过' if verify_res.get('ok') else '未通过'}",
             running=False,
             elapsed_s=elapsed_s,
             concurrency=1,

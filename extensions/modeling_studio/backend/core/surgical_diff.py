@@ -26,9 +26,8 @@ from jiuwenswarm.extensions.modeling_studio.backend.core.evolution_guard import 
     run_parameter_perturbation_gate,
     scan_workspace_anticheat,
 )
-from jiuwenswarm.extensions.modeling_studio.backend.core.rail_state import (
-    is_write_path_allowed,
-    load_rail_state,
+from jiuwenswarm.extensions.modeling_studio.backend.core.workspace_guard import (
+    is_workspace_writable_path,
     record_blocked_write,
 )
 from jiuwenswarm.extensions.modeling_studio.backend.core.runtime import (
@@ -150,18 +149,14 @@ def apply_surgical_diff_with_gates(
         return {"ok": False, "decision": "ROLLBACK", "error": f"非法工作区相对路径：{target_rel!r}"}
 
     if enforce_rail_whitelist:
-        rail_state = load_rail_state(ws)
-        allowed, norm_rel = is_write_path_allowed(ws, clean_rel, rail_state)
+        allowed, norm_rel, reason = is_workspace_writable_path(ws, clean_rel)
         if not allowed:
-            record_blocked_write(ws, "modeling_apply_surgical_diff", norm_rel)
+            record_blocked_write(ws, "modeling_apply_surgical_diff", norm_rel, reason)
             return {
                 "ok": False,
                 "blocked": True,
                 "decision": "ROLLBACK",
-                "error": (
-                    f"单模块写锁拦截：当前阶段 `{rail_state.get('stage')}` 仅允许修改 "
-                    f"{rail_state.get('allowed_write_paths')}，禁止触碰 `{norm_rel}`。"
-                ),
+                "error": f"工作区写保护拦截：{reason}",
             }
         clean_rel = norm_rel
 

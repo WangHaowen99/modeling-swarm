@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -10,8 +12,23 @@ from typing import Any
 import pytest
 
 from jiuwenswarm.extensions.modeling_studio.backend import engine
-from jiuwenswarm.extensions.modeling_studio.backend.rail import ModelingFlowGuardRail
-from jiuwenswarm.extensions.modeling_studio.extension import ModelingStudioApplicationPlugin
+from jiuwenswarm.extensions.modeling_studio.extension import (
+    ModelingStudioApplicationPlugin,
+    load_mcp_server_module,
+)
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _load_guard_rail_class() -> type:
+    rail_path = _repo_root() / "rails" / "modeling_studio_guard" / "rail.py"
+    spec = importlib.util.spec_from_file_location("modeling_studio_guard_test", rail_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.ModelingStudioGuardRail
 
 
 @pytest.fixture()
@@ -24,19 +41,21 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def test_stage0_requires_real_uploaded_files(isolated_data_dir: Path) -> None:
     """Never falls back to bundled presets when no files have been uploaded."""
-    res = engine.ingest_session_sources("sess-empty")
+    del isolated_data_dir
+    res = engine.prepare_session_sources("sess-empty", classify=False)
     assert res["ok"] is False
     assert res["error"] == "NO_UPLOADED_FILES"
 
     st = engine.get_session_state("sess-empty")
     assert st["active"] is False
-    assert st["stage"] == "idle"
+    assert st["workspace_facts"]["has_sources"] is False
 
 
-def test_full_domain_agnostic_stage0_to_stage5_and_rail_guard(
+def test_full_domain_agnostic_pipeline_and_workspace_guard(
     isolated_data_dir: Path, tmp_path: Path
 ) -> None:
-    """Verify arbitrary domain files go through Stage 0 -> 1 -> HITL -> 2 -> 3 (Verify + Rail + Heal) -> 5 -> Publish."""
+    """Verify arbitrary domain files go through prepare -> blueprint -> build -> verify -> heal -> experience -> publish."""
+    del isolated_data_dir
     spec_doc = tmp_path / "clinic_rules.md"
     spec_doc.write_text(
         "# 门诊预约与排班规程\n\n"
@@ -57,20 +76,31 @@ def test_full_domain_agnostic_stage0_to_stage5_and_rail_guard(
 
     sid = "sess-clinic"
 
-    # Stage 0: Ingest, chunk, profile & read-only snapshot
-    ing = engine.ingest_session_sources(
+    # Prepare sources (idempotent by file hash)
+    ing = engine.prepare_session_sources(
         sid,
         file_paths=[str(spec_doc), str(doctors_csv), str(appts_csv)],
         task_goal="门诊排班领域建模",
+        classify=False,
     )
     assert ing["ok"] is True
-    assert ing["stage"] == "stage1_map_reduce"
-    assert ing["schema_profile_summary"]["table_count"] == 2
-    assert len(ing["schema_profile_summary"]["value_joins"]) >= 1
-    assert len(ing["chunks"]) >= 1
+    assert ing["cached"] is False
+    assert ing["ingest"]["schema_profile_summary"]["table_count"] == 2
+    assert len(ing["ingest"]["schema_profile_summary"]["value_joins"]) >= 1
+    assert len(ing["ingest"]["chunks"]) >= 1
+    assert ing["workspace_facts"]["has_sources"] is True
+
+    # Second call with unchanged files hits hash cache
+    ing_cached = engine.prepare_session_sources(
+        sid,
+        file_paths=[str(spec_doc), str(doctors_csv), str(appts_csv)],
+        classify=False,
+    )
+    assert ing_cached["ok"] is True
+    assert ing_cached["cached"] is True
 
     # Read chunk with 1-based line numbers
-    chunk_id = ing["chunks"][0]["chunk_id"]
+    chunk_id = ing["ingest"]["chunks"][0]["chunk_id"]
     chunk = engine.read_chunk(sid, chunk_id)
     assert chunk["ok"] is True
     assert "L1:" in chunk["content"]
@@ -81,10 +111,12 @@ def test_full_domain_agnostic_stage0_to_stage5_and_rail_guard(
     q_bad = engine.query_readonly_snapshot(sid, "DELETE FROM appointments")
     assert q_bad["ok"] is False
 
-    # Stage 1: Writes are blocked before blueprint confirmation
-    blocked_s1 = engine.write_modeling_artifact(sid, "ontology/object/医生.md", "# test")
-    assert blocked_s1["blocked"] is True
+    # Workspace boundary guard blocks tampering with protected trees (resource/, releases/, traversal)
+    for bad_path in ("resource/text/tamper.md", "releases/v1/x.md", "../escape.md"):
+        blocked = engine.write_modeling_artifact(sid, bad_path, "# tamper")
+        assert blocked.get("blocked") is True
 
+    # Submit & confirm blueprint
     bp = engine.submit_blueprint_proposal(
         sid,
         {
@@ -98,16 +130,13 @@ def test_full_domain_agnostic_stage0_to_stage5_and_rail_guard(
         },
     )
     assert bp["ok"] is True
-    assert bp["stage"] == "stage1_awaiting_blueprint"
     assert "workswarm-card" in bp["card_markdown"]
 
-    # Stage 1 -> 2: Confirm & freeze global symbol table
     conf = engine.confirm_and_freeze_blueprint(sid, boundary_text="纳入全部门诊医生与预约记录")
     assert conf["ok"] is True
-    assert conf["stage"] == "stage2_generate"
     assert set(conf["frozen_symbols"]["object"]) == {"医生", "预约单"}
 
-    # Stage 2: Write one valid object and one rule with a deliberate broken anchor to trigger Stage 3 self-heal
+    # Write one valid object and one rule with deliberate broken anchors
     obj_ok = engine.write_modeling_artifact(
         sid,
         "ontology/object/医生.md",
@@ -139,36 +168,12 @@ def test_full_domain_agnostic_stage0_to_stage5_and_rail_guard(
     assert rule_bad["ok"] is True
     assert len(rule_bad["instant_issues"]) >= 2
 
-    # Stage 3 Verify: detects errors and locks write whitelist to []
+    # Verify detects errors
     ver1 = engine.run_stage_verify(sid)
     assert ver1["ok"] is False
     assert ver1["failing_files"] == ["ontology/rule/号源上限规则.md"]
 
-    # ModelingFlowGuardRail physically intercepts write calls during read-only stage3_verify
-    rail = ModelingFlowGuardRail(session_id=sid)
-    ctx = SimpleNamespace(
-        inputs=SimpleNamespace(
-            tool_name="modeling_write_artifact",
-            tool_args={"rel_path": "ontology/object/医生.md", "content": "hack"},
-            tool_result=None,
-        ),
-        extra={},
-        session=None,
-        agent=None,
-    )
-    asyncio.run(rail.before_tool_call(ctx))
-    assert ctx.extra.get("_skip_tool") is True
-    assert ctx.inputs.tool_result["blocked"] is True
-
-    # Stage 3 Bounded Self-Heal: ONLY failing file is writable; healthy file stays locked
-    heal = engine.enter_self_heal(sid)
-    assert heal["ok"] is True
-    assert heal["heal_round"] == 1
-    assert heal["allowed_write_paths"] == ["ontology/rule/号源上限规则.md"]
-
-    blocked_healthy = engine.write_modeling_artifact(sid, "ontology/object/医生.md", "# unauthorized edit")
-    assert blocked_healthy["blocked"] is True
-
+    # Direct fix without needing enter_self_heal state switch
     fix = engine.write_modeling_artifact(
         sid,
         "ontology/rule/号源上限规则.md",
@@ -183,7 +188,6 @@ def test_full_domain_agnostic_stage0_to_stage5_and_rail_guard(
     assert fix["ok"] is True
     assert fix["instant_issues"] == []
 
-    # Diff commit recorded for real self-heal edit
     st_after_heal = engine.get_session_state(sid)
     assert len((st_after_heal.get("diff_review") or {}).get("commits") or []) == 1
 
@@ -192,7 +196,7 @@ def test_full_domain_agnostic_stage0_to_stage5_and_rail_guard(
     assert ver2["ok"] is True
     assert ver2["error_count"] == 0
 
-    # Stage 5 Tacit Experience Validation: blocks case leaks, commits approved generic card with 0 TBox edits
+    # Tacit experience validation: blocks case leaks, commits approved generic card with 0 TBox edits
     exp_sub = engine.submit_experience_cards(
         sid,
         cards=[
@@ -221,94 +225,68 @@ def test_full_domain_agnostic_stage0_to_stage5_and_rail_guard(
 
     # Publish version
     pub = engine.publish_or_discard_model(sid, "publish")
-    assert pub["stage"] == "published"
+    assert pub["workspace_facts"]["published"] is True
     assert Path(pub["published"]["release_dir"]).is_dir()
 
 
-def test_modeling_team_agent_group_and_gateway_contract() -> None:
-    """Verify modeling_team loads all 8 agents cleanly (including isolated model_consumer) and Gateway RPC contract."""
+def test_native_five_resource_architecture_and_gateway_contract() -> None:
+    """Verify 5 native resource trees: agents/, skills/, mcp/ (4 groups / 27 tools), rails/, and Gateway RPCs."""
+    from jiuwenswarm.agents.harness.common.plugins.rail_manager import RailManager
     from openjiuwen.agent_teams.experts import load_agent_group_package
+    from openjiuwen.harness.resources.template_card import load_agent_template_card
 
-    repo_root = Path(__file__).resolve().parents[3]
-    team_dir = (
-        repo_root
-        / "jiuwenswarm"
-        / "resources"
-        / "agent"
-        / "workspace"
-        / "plugins"
-        / "agent_groups"
-        / "modeling_team"
-    )
-    templates = load_agent_group_package(team_dir)
-    assert set(templates.keys()) == {
-        "leader",
-        "data_explorer",
-        "spec_reader",
-        "model_architect",
-        "review_auditor",
-        "compute_engineer",
-        "model_consumer",
-        "result_verifier",
+    root = _repo_root()
+
+    # 1. Editable advisory skill
+    skill_md = root / "skills" / "modeling-approach" / "SKILL.md"
+    assert skill_md.is_file() and skill_md.stat().st_size > 200
+
+    # 2. Standalone 8 agent templates with exact least-privilege MCP connectors & 0 Python tools/rails
+    expected_connectors = {
+        "leader": ("modeling-admin", "modeling-author", "modeling-evidence", "modeling-consume"),
+        "data_explorer": ("modeling-evidence", "modeling-consume"),
+        "spec_reader": ("modeling-evidence", "modeling-consume"),
+        "model_architect": ("modeling-author", "modeling-evidence", "modeling-consume"),
+        "compute_engineer": ("modeling-author", "modeling-evidence", "modeling-consume"),
+        "review_auditor": ("modeling-evidence", "modeling-consume"),
+        "result_verifier": ("modeling-evidence", "modeling-consume"),
+        "model_consumer": ("modeling-consume",),
     }
-    assert len(templates["leader"].tools) == 23
-    assert len(templates["spec_reader"].tools) == 6
-    assert len(templates["model_architect"].tools) >= 8
-    assert len(templates["compute_engineer"].tools) >= 7
-    assert len(templates["model_consumer"].tools) == 8
-    assert len(templates["model_consumer"].rails) == 1
-    assert len(templates["leader"].rails) == 1
+    tpl_root = root / "agents" / "agent_templates"
+    for agent_id, want_conns in expected_connectors.items():
+        manifest = tpl_root / agent_id / "manifest.json"
+        assert manifest.is_file(), f"Missing standalone template {agent_id}"
+        card = load_agent_template_card(manifest)
+        assert tuple(card.connectors) == want_conns, f"{agent_id} connectors mismatch: {card.connectors}"
+
+    # Default modeling_team AgentGroup loads all 8 purely declarative members
+    group_dir = root / "agents" / "agent_groups" / "modeling_team"
+    templates = load_agent_group_package(group_dir)
+    assert set(templates.keys()) == set(expected_connectors.keys())
+    for name, tpl in templates.items():
+        assert len(getattr(tpl, "tools", []) or []) == 0, f"{name} must not bundle Python tools"
+        assert len(getattr(tpl, "rails", []) or []) == 0, f"{name} must not bundle Python rails"
     assert len(templates["leader"].skills) == 1
 
-    # Independent read-only auditors & model_consumer never receive write or raw-doc tools
-    def _tool_id(spec: Any) -> str:
-        card = getattr(spec, "card", None)
-        if card is not None and getattr(card, "name", None):
-            return str(card.name)
-        for attr in ("class_name", "cls_name", "name"):
-            val = getattr(spec, attr, None)
-            if val:
-                return str(val)
-        return str(spec)
+    # 3. 4 mutually exclusive FastMCP servers exposing 27 tools
+    mcp_mod = load_mcp_server_module()
+    assert mcp_mod is not None
+    by_group = mcp_mod.list_all_group_tools()
+    assert {k: len(v) for k, v in by_group.items()} == {
+        "modeling-admin": 7,
+        "modeling-author": 8,
+        "modeling-evidence": 4,
+        "modeling-consume": 8,
+    }
+    flat_tools = [t for lst in by_group.values() for t in lst]
+    assert len(flat_tools) == len(set(flat_tools)) == 27
 
-    auditor_tool_ids = {_tool_id(t) for t in templates["review_auditor"].tools}
-    verifier_tool_ids = {_tool_id(t) for t in templates["result_verifier"].tools}
-    consumer_tool_ids = {_tool_id(t) for t in templates["model_consumer"].tools}
-    for forbidden in (
-        "WriteModelingArtifactTool",
-        "BatchGenerateModelingArtifactsTool",
-        "BatchHealModelingArtifactsTool",
-        "ExtractAboxInstancesTool",
-        "GenerateComputeUnitTool",
-        "ApplySurgicalDiffTool",
-        "modeling_write_artifact",
-        "modeling_batch_generate_artifacts",
-        "modeling_batch_heal_artifacts",
-        "modeling_extract_abox_instances",
-        "modeling_generate_compute_unit",
-        "modeling_apply_surgical_diff",
-    ):
-        assert forbidden not in auditor_tool_ids
-        assert forbidden not in verifier_tool_ids
-        assert forbidden not in consumer_tool_ids
+    # 4. Global safety rail validates cleanly under WorkSwarm RailManager
+    rail_src = (root / "rails" / "modeling_studio_guard" / "rail.py").read_text(encoding="utf-8")
+    RailManager._validate_rail_file(rail_src, "modeling_studio_guard")
+    assert RailManager._extract_class_name(rail_src, "modeling_studio_guard") == "ModelingStudioGuardRail"
 
-    # Consumer must NEVER have raw-chunk read or grading tools
-    for raw_or_grade in (
-        "ReadModelingChunkTool",
-        "GradeEvalAnswersTool",
-        "modeling_read_chunk",
-        "modeling_grade_answers",
-    ):
-        assert raw_or_grade not in consumer_tool_ids
-
-    spec_tool_ids = {_tool_id(t) for t in templates["spec_reader"].tools}
-    arch_tool_ids = {_tool_id(t) for t in templates["model_architect"].tools}
-    assert any("RouteModelingCorpusTool" in x or "modeling_route_corpus" in x for x in spec_tool_ids)
-    assert any("MapExtractModelingChunksTool" in x or "modeling_map_extract_chunks" in x for x in spec_tool_ids)
-    assert any("BatchGenerateModelingArtifactsTool" in x or "modeling_batch_generate_artifacts" in x for x in arch_tool_ids)
-    assert any("BatchHealModelingArtifactsTool" in x or "modeling_batch_heal_artifacts" in x for x in arch_tool_ids)
-
-    # Verify Gateway RPC contract has no preset catalog or fake LLM-less analyze/confirm endpoints
+    # 5. Gateway RPC contract includes per-expert model config & source prep RPCs
     registered: set[str] = set()
 
     class _DummyChannel:
@@ -320,13 +298,17 @@ def test_modeling_team_agent_group_and_gateway_contract() -> None:
     plugin.bind_web_channel(_DummyChannel(), services=None)  # type: ignore[arg-type]
     assert registered == {
         "modeling.studio.state.get",
+        "modeling.studio.sources.prepare",
         "modeling.studio.blueprint.draft",
         "modeling.studio.experience.commit",
         "modeling.studio.publish",
         "modeling.studio.source.read",
+        "modeling.studio.artifact.read",
         "modeling.studio.eval.ask",
         "modeling.studio.eval.run",
         "modeling.studio.flywheel.run",
+        "modeling.studio.models.get",
+        "modeling.studio.models.set",
     }
 
 
@@ -472,7 +454,7 @@ def test_concurrent_route_map_batch_generate_verify_and_heal(
     routed = engine.route_session_corpus(sid, max_workers=4)
     assert routed["ok"] is True
     assert len(routed["parameter_cards"]) == 2
-    assert len(routed["recommended_experts"]) >= 4
+    assert len(routed["global_backbone_files"]) >= 1 and len(routed["entity_dossier_files"]) == 2
 
     # Stage 1: Concurrent Map extraction
     mapped = engine.run_stage1_map_extract(sid, max_workers=4)
@@ -492,10 +474,6 @@ def test_concurrent_route_map_batch_generate_verify_and_heal(
         },
     )
     assert bp["ok"] is True
-
-    # Batch generate is blocked BEFORE confirmation
-    blocked_gen = engine.run_stage2_batch_generate(sid, max_workers=4)
-    assert blocked_gen["blocked"] is True
 
     conf = engine.confirm_and_freeze_blueprint(sid)
     assert conf["ok"] is True
@@ -522,13 +500,7 @@ def test_concurrent_route_map_batch_generate_verify_and_heal(
     assert ver1["failing_files"] == ["ontology/rule/负荷上限规则.md"]
     assert ver1["reconcile"]["expected_items"] >= 1
 
-    # Batch heal is blocked before enter_self_heal
-    blocked_heal = engine.run_stage3_batch_heal(sid, max_workers=4)
-    assert blocked_heal["blocked"] is True
-
-    # Enter self-heal -> batch heal fixes failing file & records unified diff
-    heal_enter = engine.enter_self_heal(sid)
-    assert heal_enter["ok"] is True
+    # Direct batch heal fixes failing files & records unified diff without needing enter_self_heal
     healed = engine.run_stage3_batch_heal(sid, max_workers=4)
     assert healed["ok"] is True
     assert len(healed["healed_files"]) == 1
@@ -543,25 +515,51 @@ def test_concurrent_route_map_batch_generate_verify_and_heal(
     assert len(st["diff_review"]["commits"]) >= 1
 
 
-def test_rail_blocks_batch_tools_outside_allowed_stages(isolated_data_dir: Path, tmp_path: Path) -> None:
-    """ModelingFlowGuardRail strictly blocks batch generate outside stage2 and batch heal outside stage3_heal."""
+def test_guard_rail_workspace_boundary_and_custom_expert_coverage(
+    isolated_data_dir: Path, tmp_path: Path
+) -> None:
+    """Global ModelingStudioGuardRail protects resource/releases/escape for any expert, auto-injects session_id, and no-ops elsewhere."""
     del isolated_data_dir
+    GuardRail = _load_guard_rail_class()
     doc = tmp_path / "doc.md"
     doc.write_text("# 规程\n条目一。\n", encoding="utf-8")
-    sid = "sess-rail-batch"
-    engine.ingest_session_sources(sid, file_paths=[str(doc)])
+    sid = "sess-guard-boundary"
+    engine.prepare_session_sources(sid, file_paths=[str(doc)], classify=False)
 
-    rail = ModelingFlowGuardRail(session_id=sid)
-    for tool_name in ("modeling_batch_generate_artifacts", "modeling_batch_heal_artifacts"):
-        ctx = SimpleNamespace(
-            inputs=SimpleNamespace(tool_name=tool_name, tool_args={}, tool_result=None),
+    rail = GuardRail(session_id=sid)
+
+    # Auto-injects session_id on modeling MCP tools and allows normal writes (no stage lock!)
+    ctx_ok = SimpleNamespace(
+        inputs={"tool_name": "modeling-author__modeling_write_artifact", "tool_args": {"rel_path": "ontology/object/Demo.md", "content": "# Demo"}},
+        extra={},
+        session=SimpleNamespace(session_id=sid),
+        agent=SimpleNamespace(name="brand_new_custom_expert"),
+    )
+    asyncio.run(rail.before_tool_call(ctx_ok))
+    assert ctx_ok.extra.get("_skip_tool") is not True
+    assert ctx_ok.inputs["tool_args"]["session_id"] == sid
+
+    # Blocks protected trees even for brand-new custom experts via generic write_file
+    for bad_target in ("resource/text/hack.md", "releases/v0.1.0/x.md", "../outside.md"):
+        ctx_bad = SimpleNamespace(
+            inputs={"tool_name": "write_file", "tool_args": {"file_path": bad_target}},
             extra={},
-            session=None,
-            agent=None,
+            session=SimpleNamespace(session_id=sid),
+            agent=SimpleNamespace(name="brand_new_custom_expert"),
         )
-        asyncio.run(rail.before_tool_call(ctx))
-        assert ctx.extra.get("_skip_tool") is True
-        assert ctx.inputs.tool_result["blocked"] is True
+        asyncio.run(rail.before_tool_call(ctx_bad))
+        assert ctx_bad.extra.get("_skip_tool") is True
+
+    # Non-modeling session: generic write_file is an immediate no-op
+    other_rail = GuardRail(session_id="sess-ordinary-chat")
+    ctx_other = SimpleNamespace(
+        inputs={"tool_name": "write_file", "tool_args": {"file_path": "resource/notes.md"}},
+        extra={},
+        session=SimpleNamespace(session_id="sess-ordinary-chat"),
+        agent=SimpleNamespace(name="general_writer"),
+    )
+    asyncio.run(other_rail.before_tool_call(ctx_other))
+    assert ctx_other.extra.get("_skip_tool") is not True
 
 
 def test_session_llm_rejects_placeholder_and_resolves_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -591,59 +589,58 @@ def test_session_llm_rejects_placeholder_and_resolves_env(monkeypatch: pytest.Mo
     assert cfg.model_name == "glm-5.2"
 
 
-def test_consumer_isolation_rail_blocks_raw_file_and_shell_tools(
+def test_guard_rail_isolates_model_consumer_strictly(
     isolated_data_dir: Path, tmp_path: Path
 ) -> None:
-    """ConsumerIsolationRail allows ONLY read-only model consumption tools and blocks raw/write/shell tools."""
+    """ModelingStudioGuardRail allows ONLY read-only model consumption tools for model_consumer."""
     del isolated_data_dir
-    from jiuwenswarm.extensions.modeling_studio.backend.rail import ConsumerIsolationRail
+    GuardRail = _load_guard_rail_class()
 
     doc = tmp_path / "manual.md"
     doc.write_text("# 手册\n条款。\n", encoding="utf-8")
     sid = "sess-consumer-rail"
-    engine.ingest_session_sources(sid, file_paths=[str(doc)])
+    engine.prepare_session_sources(sid, file_paths=[str(doc)], classify=False)
 
-    rail = ConsumerIsolationRail(session_id=sid)
+    rail = GuardRail(session_id=sid)
 
     for allowed_tool in (
-        "modeling_query_abox",
-        "modeling_get_instances",
-        "modeling_search_ontology",
-        "modeling_query_snapshot",
-        "modeling_run_compute_unit",
-        "modeling_batch_answer_cases",
+        "modeling-consume__modeling_query_abox",
+        "modeling-consume__modeling_get_instances",
+        "modeling-consume__modeling_search_ontology",
+        "modeling-consume__modeling_query_snapshot",
+        "modeling-consume__modeling_run_compute_unit",
+        "modeling-consume__modeling_batch_answer_cases",
         "send_message",
     ):
         ctx = SimpleNamespace(
-            inputs=SimpleNamespace(tool_name=allowed_tool, tool_args={}, tool_result=None),
+            inputs={"tool_name": allowed_tool, "tool_args": {}},
             extra={},
-            session=None,
-            agent=None,
+            session=SimpleNamespace(session_id=sid),
+            agent=SimpleNamespace(name="model_consumer"),
         )
         asyncio.run(rail.before_tool_call(ctx))
-        assert ctx.extra.get("_skip_tool") is not True
+        assert ctx.extra.get("_skip_tool") is not True, f"Should allow {allowed_tool}"
 
     for blocked_tool in (
         "read_file",
         "write_file",
         "bash",
         "free_search",
-        "modeling_read_chunk",
-        "modeling_write_artifact",
-        "modeling_grade_answers",
-        "modeling_apply_surgical_diff",
-        "modeling_run_evolution_flywheel",
+        "modeling-evidence__modeling_read_chunk",
+        "modeling-author__modeling_write_artifact",
+        "modeling-evidence__modeling_grade_answers",
+        "modeling-author__modeling_apply_surgical_diff",
+        "modeling-author__modeling_run_evolution_flywheel",
+        "modeling-admin__modeling_publish_version",
     ):
         ctx = SimpleNamespace(
-            inputs=SimpleNamespace(tool_name=blocked_tool, tool_args={}, tool_result=None),
+            inputs={"tool_name": blocked_tool, "tool_args": {}},
             extra={},
-            session=None,
-            agent=None,
+            session=SimpleNamespace(session_id=sid),
+            agent=SimpleNamespace(name="model_consumer"),
         )
         asyncio.run(rail.before_tool_call(ctx))
-        assert ctx.extra.get("_skip_tool") is True
-        assert ctx.inputs.tool_result["blocked"] is True
-
+        assert ctx.extra.get("_skip_tool") is True, f"Should block {blocked_tool}"
 
 class _FakePhase2ALLM:
     """Deterministic fake LLM for Step 2A: ABox extraction, 2-pass disambiguation, isolated consumer & blind judge."""
@@ -759,9 +756,7 @@ def test_phase2a_abox_extraction_disambiguation_fts5_and_isolated_eval(
         },
     )
 
-    # Blocked before blueprint confirmation
-    blocked = engine.run_stage2_extract_abox(sid, llm=_FakePhase2ALLM())  # type: ignore[arg-type]
-    assert blocked["blocked"] is True
+
 
     engine.confirm_and_freeze_blueprint(sid)
 
@@ -1399,3 +1394,495 @@ def test_default_all_snapshot_table_views_and_lightweight_probe(tmp_path: Path):
 
 
 
+
+
+# ---------------------------------------------------------------------------
+# Stage state-machine continuity tests: every stage must have a forward path
+# ---------------------------------------------------------------------------
+
+_VALID_OBJECT_MD = (
+    "# 对象描述\n门诊坐诊医生。\n\n"
+    "# 数据来源\ndoctors\n\n"
+    "# 对象属性清单\n"
+    "| 中文名 | 英文名称 | 类型 | 必填 | 唯一 | 示例 | 规则 |\n"
+    "| --- | --- | --- | --- | --- | --- | --- |\n"
+    "| 医生编号 | doctor_id | 字符串 | 是 | 是 | DOC_01 | 主键 |\n"
+    "| 科室 | dept_name | 字符串 | 是 | 否 | 心内科 | 科室 |\n\n"
+    "# 关联对象\n- 医生 → 接诊 → 预约单\n"
+)
+
+
+def _prepare_generated_session(sid: str, tmp_path: Path) -> None:
+    """Ingest -> blueprint -> confirm -> one valid object artifact (ends in stage2_generate)."""
+    spec_doc = tmp_path / "clinic_rules.md"
+    spec_doc.write_text(
+        "# 门诊预约与排班规程\n\n## 号源分配\n每位专家每日最多开放 30 个预约号源。\n\n"
+        "## 取消政策\n就诊前 2 小时内不可线上取消预约。\n",
+        encoding="utf-8",
+    )
+    doctors_csv = tmp_path / "doctors.csv"
+    doctors_csv.write_text(
+        "doctor_id,dept_name,daily_quota\nDOC_01,心内科,30\nDOC_02,神经内科,25\n", encoding="utf-8"
+    )
+    appts_csv = tmp_path / "appointments.csv"
+    appts_csv.write_text(
+        "appt_id,doctor_id,status\nA001,DOC_01,confirmed\nA002,DOC_02,confirmed\n", encoding="utf-8"
+    )
+    engine.ingest_session_sources(
+        sid,
+        file_paths=[str(spec_doc), str(doctors_csv), str(appts_csv)],
+        task_goal="门诊排班领域建模",
+    )
+    engine.submit_blueprint_proposal(
+        sid,
+        {
+            "model_name": "门诊预约排班模型",
+            "boundary_text": "纳入门诊医生与预约记录，排除住院部排班",
+            "objects": [
+                {"name": "医生", "data_source": "doctors"},
+                {"name": "预约单", "data_source": "appointments"},
+            ],
+            "rules": [{"name": "号源上限规则"}],
+        },
+    )
+    engine.confirm_and_freeze_blueprint(sid)
+    ok = engine.write_modeling_artifact(sid, "ontology/object/医生.md", _VALID_OBJECT_MD)
+    assert ok["ok"] is True and ok["instant_issues"] == []
+
+
+def test_workspace_facts_and_expert_models_persistence(
+    isolated_data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify objective workspace_facts, expert_models.json sanitization, and SessionLLMClient.for_expert override."""
+    del isolated_data_dir
+    from jiuwenswarm.extensions.modeling_studio.backend.core.session_llm import (
+        resolve_session_model_config,
+    )
+
+    sid = "sess-facts-models"
+    _prepare_generated_session(sid, tmp_path)
+
+    st = engine.get_session_state(sid)
+    wf = st["workspace_facts"]
+    assert wf["has_sources"] is True
+    assert wf["has_artifacts"] is True
+    assert wf["artifact_count"] >= 1
+    assert wf["verified"] is False
+    assert "建模内容" in wf["summary_text"]
+
+    ver = engine.run_stage_verify(sid)
+    assert ver["ok"] is True
+    st2 = engine.get_session_state(sid)
+    assert st2["workspace_facts"]["verified"] is True
+    assert st2["workspace_facts"]["verify_ok"] is True
+
+    # Expert model persistence + sanitization of invalid keys
+    saved = engine.update_expert_models(
+        {
+            "model_architect": "claude-sonnet-4",
+            "custom_solver": "deepseek-reasoner",
+            "../bad_key": "ignored",
+            "leader": "",
+        },
+        session_id=sid,
+    )
+    assert saved["ok"] is True
+    assert saved["expert_models"]["model_architect"]["model_name"] == "claude-sonnet-4"
+    assert saved["expert_models"]["custom_solver"]["model_name"] == "deepseek-reasoner"
+    assert any(s["id"] == "model_architect" and s["model"] == "claude-sonnet-4" for s in saved["experts"])
+    assert "../bad_key" not in saved["expert_models"]
+    assert "leader" not in saved["expert_models"]
+
+    # SessionLLMClient config honors per-expert override cleanly
+    monkeypatch.setenv("MODELING_LLM_API_BASE", "https://api.internal.test/v1")
+    monkeypatch.setenv("MODELING_LLM_API_KEY", "sk-unit-test")
+    monkeypatch.setenv("MODELING_LLM_MODEL", "default-global-model")
+    cfg_default = resolve_session_model_config(sid)
+    cfg_arch = resolve_session_model_config(sid, expert_id="model_architect")
+    assert cfg_default.model_name == "default-global-model"
+    assert cfg_arch.model_name == "claude-sonnet-4"
+
+
+def test_prepare_sources_hash_invalidation_on_file_edit(
+    isolated_data_dir: Path, tmp_path: Path
+) -> None:
+    """prepare_session_sources caches by file content hash and re-ingests when a source changes."""
+    del isolated_data_dir
+    doc = tmp_path / "policy.md"
+    doc.write_text("# 规程\n版本一。\n", encoding="utf-8")
+    sid = "sess-hash-cache"
+
+    r1 = engine.prepare_session_sources(sid, file_paths=[str(doc)], classify=False)
+    assert r1["ok"] is True and r1["cached"] is False
+
+    r2 = engine.prepare_session_sources(sid, file_paths=[str(doc)], classify=False)
+    assert r2["ok"] is True and r2["cached"] is True
+
+    doc.write_text("# 规程\n版本二新增规则。\n", encoding="utf-8")
+    r3 = engine.prepare_session_sources(sid, file_paths=[str(doc)], classify=False)
+    assert r3["ok"] is True and r3["cached"] is False
+
+
+def test_publish_default_guard_force_override_and_discard(
+    isolated_data_dir: Path, tmp_path: Path
+) -> None:
+    """Failing verify blocks default publish (force=False); force=True overrides; discard cleanly resets."""
+    del isolated_data_dir
+    sid = "sess-publish-flex"
+    _prepare_generated_session(sid, tmp_path)
+
+    # Introduce a failing rule and run verify
+    engine.write_modeling_artifact(
+        sid,
+        "ontology/rule/坏规则.md",
+        "# 规则描述\n坏规则\n\n# 规则类型\n硬约束\n\n# 适用对象\n[[不存在的对象]]\n\n# 约束表达\nx<=1\n",
+    )
+    ver = engine.run_stage_verify(sid)
+    assert ver["ok"] is False
+
+    # Default (force=False) rejects publish when verify reported errors
+    with pytest.raises(ValueError):
+        engine.publish_or_discard_model(sid, "publish")
+
+    # Explicit force=True publishes draft immediately without forcing stage transitions
+    forced = engine.publish_or_discard_model(sid, "publish", version="v0.1.0-draft", force=True)
+    assert forced["workspace_facts"]["published"] is True
+    assert forced["published"]["version"] == "v0.1.0-draft"
+
+    # Discard resets blueprint, evaluation, and publish status cleanly
+    disc = engine.publish_or_discard_model(sid, "discard")
+    assert disc["blueprint"]["confirmed"] is False
+    assert disc["evaluation"] is None
+    assert disc["workspace_facts"]["published"] is False
+    assert disc["published"]["action"] == "discard"
+
+
+def test_confirm_requires_submitted_blueprint(isolated_data_dir: Path, tmp_path: Path) -> None:
+    del isolated_data_dir
+    doc = tmp_path / "doc.md"
+    doc.write_text("# 规程\n条目一。\n", encoding="utf-8")
+    sid = "sess-confirm-guard"
+    engine.prepare_session_sources(sid, file_paths=[str(doc)], classify=False)
+
+    res = engine.confirm_and_freeze_blueprint(sid)
+    assert res["ok"] is False
+
+
+def test_surgical_diff_promote_marks_needs_reverify_until_verified(
+    isolated_data_dir: Path, tmp_path: Path
+) -> None:
+    del isolated_data_dir
+    sid = "sess-reverify"
+    _prepare_generated_session(sid, tmp_path)
+    assert engine.run_stage_verify(sid)["ok"] is True
+
+    patch = (
+        "<<<SEARCH\n"
+        "门诊坐诊医生。\n"
+        "===\n"
+        "门诊坐诊医生（复核修订）。\n"
+        ">>>REPLACE"
+    )
+    res = engine.apply_stage5_surgical_diff(sid, "ontology/object/医生.md", patch)
+    assert res["ok"] is True and res["decision"] == "PROMOTE"
+    assert engine.get_session_state(sid)["evaluation"].get("needs_reverify") is True
+    with pytest.raises(ValueError):
+        engine.publish_or_discard_model(sid, "publish")
+
+    assert engine.run_stage_verify(sid)["ok"] is True
+    assert not engine.get_session_state(sid)["evaluation"].get("needs_reverify")
+    assert engine.publish_or_discard_model(sid, "publish")["workspace_facts"]["published"] is True
+
+
+def test_mcp_server_live_streamable_http_and_publish_error_handling(
+    isolated_data_dir: Path, tmp_path: Path
+) -> None:
+    """Verify 4-group FastMCP HTTP server handles live calls & returns structured error on unverified publish."""
+    del isolated_data_dir
+    from fastmcp import Client
+
+    doc = tmp_path / "doc.md"
+    doc.write_text("# 规程\n条目一。\n", encoding="utf-8")
+    sid = "sess-mcp-live"
+    engine.prepare_session_sources(sid, file_paths=[str(doc)], classify=False)
+
+    mcp_mod = load_mcp_server_module()
+    assert mcp_mod is not None
+
+    async def _run() -> None:
+        mgr = mcp_mod.ModelingMCPServerManager(host="127.0.0.1", port=0)
+        urls = await mgr.start()
+        try:
+            async with Client(urls["modeling-consume"]) as c_consume:
+                res = await c_consume.call_tool("modeling_get_status", {"session_id": sid})
+                assert sid in str(res)
+                assert "workspace_facts" in str(res)
+
+            async with Client(urls["modeling-admin"]) as c_admin:
+                res = await c_admin.call_tool(
+                    "modeling_publish_version",
+                    {"session_id": sid, "action": "publish", "force": False},
+                )
+                assert '"ok":false' in str(res).lower() or "质量检查" in str(res) or "产物" in str(res)
+        finally:
+            await mgr.stop()
+
+    asyncio.run(_run())
+
+
+def test_read_modeling_artifact_readonly_guards(isolated_data_dir: Path, tmp_path: Path) -> None:
+    del isolated_data_dir
+    sid = "sess-artifact-read"
+    _prepare_generated_session(sid, tmp_path)
+    ok = engine.read_modeling_artifact(sid, "ontology/object/医生.md")
+    assert ok["ok"] is True and "# 对象描述" in ok["content"]
+    assert engine.read_modeling_artifact(sid, "../etc/passwd")["ok"] is False
+    assert engine.read_modeling_artifact(sid, "resource/schema_profile.json")["ok"] is False
+    assert engine.read_modeling_artifact(sid, "ontology/object/不存在.md")["ok"] is False
+
+
+def test_blueprint_cleans_names_filters_meta_items_and_resolves_tables(
+    isolated_data_dir: Path, tmp_path: Path
+) -> None:
+    del isolated_data_dir
+    from jiuwenswarm.extensions.modeling_studio.backend.core.metamodel import sanitize_artifact_name
+
+    assert sanitize_artifact_name("BIZ_CD_CERT=SOCI_UNIFIED_CRDT_CD[-10:]派生字段标记") == "BIZ_CD_CERT=SOCI_UNIFIED_CRDT_CD[-10-]派生字段标记"
+    assert "/" not in sanitize_artifact_name("A/B 规则") and "\\" not in sanitize_artifact_name("A\\B")
+    assert ":" not in sanitize_artifact_name("a:b")
+
+    doc = tmp_path / "doc.md"
+    doc.write_text("# 规程\n条目一。\n", encoding="utf-8")
+    csv = tmp_path / "orders.csv"
+    csv.write_text("order_id,customer_id,amount\nO1,C1,10\n", encoding="utf-8")
+    sid = "sess-bp-clean"
+    engine.ingest_session_sources(sid, file_paths=[str(doc), str(csv)])
+
+    bp = engine.submit_blueprint_proposal(
+        sid,
+        {
+            "model_name": "清洗测试模型",
+            "boundary_text": "全部",
+            # data_source omitted -> must resolve to the real table by name
+            "objects": [{"name": "orders"}],
+            "rules": [
+                {"name": "订单金额校验规则"},
+                {"name": "GRO_LIST↔ERM 三列互验"},
+                {"name": "红队复核0硬伤/4中/4低"},
+                {"name": "订单金额校验规则"},
+            ],
+            "metrics": [
+                {"name": "订单总数"},
+                {"name": "12处value_joins全部真实外键确认率100%"},
+                {"name": "4个空切片补抽38对象/97规则/29指标"},
+            ],
+        },
+    )
+    assert bp["ok"] is True
+    state = engine.get_session_state(sid)
+    objs = state["blueprint"]["objects"]
+    assert objs[0]["name"] == "orders" and objs[0]["data_source"] == "orders"
+    rule_names = [r["name"] for r in state["blueprint"]["rules"]]
+    assert rule_names == ["订单金额校验规则", "GRO_LIST-ERM 三列互验"]
+    metric_names = [m["name"] for m in state["blueprint"]["metrics"]]
+    assert metric_names == ["订单总数"]
+
+    # write path guard rejects colon (NTFS ADS) and other invalid characters
+    engine.confirm_and_freeze_blueprint(sid)
+    bad = engine.write_modeling_artifact(sid, "ontology/rule/坏:名字.md", "# x")
+    assert bad["ok"] is False and "非法字符" in bad["error"]
+
+
+def test_rule_type_section_is_normalized() -> None:
+    from jiuwenswarm.extensions.modeling_studio.backend.core.concurrent_ops import _fix_rule_type_section
+
+    linked = "# 规则描述\nx\n\n# 规则类型\n[[FT前缀3位字母]]\n\n# 适用对象\n[[FT账户]]\n"
+    out = _fix_rule_type_section(linked)
+    assert "# 规则类型\n硬约束\n" in out and "[[FT前缀3位字母]]" not in out
+    soft = "# 规则类型\n软约束\n\n# 适用对象\n"
+    assert _fix_rule_type_section(soft) == soft
+    hint = "# 规则类型\n建议性提示\n\n# 适用对象\n"
+    assert "# 规则类型\n提示\n" in _fix_rule_type_section(hint)
+
+
+def test_batch_generate_uses_physical_renderer_when_data_source_missing(
+    isolated_data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del isolated_data_dir
+    csv = tmp_path / "orders.csv"
+    csv.write_text("order_id,customer_id,amount\nO1,C1,10\nO2,C2,20\n", encoding="utf-8")
+    doc = tmp_path / "doc.md"
+    doc.write_text("# 规程\n订单金额不得为空。\n", encoding="utf-8")
+
+    called: list[str] = []
+
+    class FakeLLM:
+        def chat(self, **kwargs: Any) -> str:
+            called.append(str(kwargs.get("stage")))
+            if kwargs.get("stage") == "stage2_object_phys":
+                return (
+                    '{"description":"订单表","aliases":["订单"],"query_boundary":"按订单号",'
+                    '"columns":{"order_id":{"cn":"订单编号","desc":"唯一编号","rule":"主键"},'
+                    '"customer_id":{"cn":"客户编号","desc":"下单客户","rule":"无"},'
+                    '"amount":{"cn":"金额","desc":"订单金额","rule":"元"}}}'
+                )
+            return "# 规则描述\n订单金额不得为空。\n\n# 规则类型\n硬约束\n\n# 适用对象\n[[orders]]\n\n# 约束表达\namount 非空\n\n# 原始资料来源\nresource/text/business/doc.md#L1-L2\n"
+
+        def summary(self) -> dict[str, Any]:
+            return {}
+
+    sid = "sess-phys-fallback"
+    engine.ingest_session_sources(sid, file_paths=[str(doc), str(csv)])
+    # Blueprint with table object lacking data_source
+    engine.submit_blueprint_proposal(
+        sid,
+        {
+            "model_name": "订单模型",
+            "boundary_text": "全部",
+            "objects": [{"name": "orders"}],
+            "rules": [{"name": "订单金额非空"}],
+        },
+    )
+    engine.confirm_and_freeze_blueprint(sid)
+    gen = engine.run_stage2_batch_generate(sid, max_workers=2, llm=FakeLLM())  # type: ignore[arg-type]
+    assert gen["ok"] is True
+    assert "stage2_object_phys" in called
+    ws = engine.get_session_workspace(sid)
+    md = (ws / "ontology" / "object" / "orders.md").read_text(encoding="utf-8")
+    assert "| 中文名称 | 英文名称 | 描述 | 主键 | 类型 | 属性别名 | 属性规则 |" in md
+
+
+def test_safe_line_int_handles_L_prefixed_and_range_strings() -> None:
+    from jiuwenswarm.extensions.modeling_studio.backend.core import abox_engine, concurrent_ops
+
+    for fn in (concurrent_ops._safe_line_int, abox_engine._safe_line_int):
+        assert fn("L12", 1) == 12
+        assert fn("L3-L18", 1) == 3
+        assert fn(25, 1) == 25
+        assert fn("invalid", 7) == 7
+        assert fn(None, 4) == 4
+
+
+def test_resolve_table_data_source_supports_tables_list_and_semantic_chunk_ranking() -> None:
+    from jiuwenswarm.extensions.modeling_studio.backend.core.concurrent_ops import _rank_relevant_chunks
+    from jiuwenswarm.extensions.modeling_studio.backend.core.metamodel import resolve_table_data_source
+
+    tables = {"NCDS_CUST_ERM_PATING_SUM": {}, "NCDS_CUST_DEPOSIT_GRO_LIST": {}}
+    assert (
+        resolve_table_data_source({"name": "客户评级档案", "tables": ["NCDS_CUST_ERM_PATING_SUM"]}, tables)
+        == "NCDS_CUST_ERM_PATING_SUM"
+    )
+    assert (
+        resolve_table_data_source({"name": "对公客户", "source_table": "ncds_cust_deposit_gro_list"}, tables)
+        == "NCDS_CUST_DEPOSIT_GRO_LIST"
+    )
+
+    chunks = [
+        {
+            "chunk_id": "schema::L1-L20",
+            "file": "resource/text/schema/bank_tables.md",
+            "domain_group": "数据表结构",
+            "items": [{"name": "NCDS_CUST_IPO_INF"}],
+            "rules": [],
+        },
+        {
+            "chunk_id": "biz_export::L1-L90",
+            "file": "resource/text/business/国际产品手册-出口订单融资.md",
+            "domain_group": "出口贸易融资",
+            "items": [{"name": "出口订单融资"}],
+            "rules": [{"title": "出口订单融资融通比例限制", "condition_and_constraint": "AA-级以上最高90%，其他70%，最长6个月"}],
+        },
+    ]
+    ranked = _rank_relevant_chunks(
+        {"name": "出口贸易融资比例与期限规则", "description": "出口订单融资比例与最长期限"},
+        chunks,
+        top_k=2,
+        prefer_business=True,
+    )
+    assert ranked[0]["chunk_id"] == "biz_export::L1-L90"
+
+
+def test_abox_select_catalog_chunks_reads_new_route_keys_and_skips_schema(tmp_path: Path) -> None:
+    from jiuwenswarm.extensions.modeling_studio.backend.core.abox_engine import _select_catalog_chunks
+
+    ws = tmp_path / "ws"
+    (ws / "resource").mkdir(parents=True)
+    (ws / ".modeling-state").mkdir(parents=True)
+    (ws / "resource" / "corpus_manifest.json").write_text(
+        json.dumps(
+            {
+                "chunks": [
+                    {"chunk_id": "c_schema", "file": "resource/text/schema/tables.md", "source_file": "tables.xlsx"},
+                    {"chunk_id": "c_cat", "file": "resource/text/business/export_catalog.md", "source_file": "export_catalog.md"},
+                    {"chunk_id": "c_bb", "file": "resource/text/business/order_financing.md", "source_file": "order_financing.md"},
+                    {"chunk_id": "c_noise", "file": "resource/text/business/changelog.md", "source_file": "changelog.md"},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (ws / ".modeling-state" / "corpus_route.json").write_text(
+        json.dumps(
+            {
+                "inline_catalog_docs": [{"file": "resource/text/business/export_catalog.md"}],
+                "global_backbone_docs": [{"file": "resource/text/business/order_financing.md"}],
+                "noise_docs": [{"file": "resource/text/business/changelog.md"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    selected = _select_catalog_chunks(ws, include_all_if_none=True)
+    ids = [c["chunk_id"] for c in selected]
+    assert "c_cat" in ids
+    assert "c_bb" in ids
+    assert "c_schema" not in ids
+    assert "c_noise" not in ids
+
+
+def test_normalize_eval_cases_accepts_string_expected_and_ground_truth() -> None:
+    from jiuwenswarm.extensions.modeling_studio.backend.core.eval_runner import normalize_eval_cases
+
+    cases = normalize_eval_cases(
+        [
+            {"case_id": "c1", "question": "Q1", "expected": "AA-级最高90%，最长6个月"},
+            {"case_id": "c2", "question": "Q2", "ground_truth": "推荐国际福费廷"},
+            {"case_id": "c3", "question": "Q3", "params": {"x": 1}, "expected": {"y": 2}},
+        ]
+    )
+    assert cases[0]["reference"] == "AA-级最高90%，最长6个月"
+    assert cases[1]["reference"] == "推荐国际福费廷"
+    assert cases[2]["reference"] == ""
+    assert cases[2]["expected"] == {"y": 2}
+
+
+def test_stage1_map_cache_invalidates_when_include_dossiers_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    doc = tmp_path / "handbook.md"
+    doc.write_text("# 产品手册\n出口订单融资最高比例90%，最长6个月。\n", encoding="utf-8")
+
+    sid = "sess-map-cache-flag"
+    engine.prepare_session_sources(sid, file_paths=[str(doc)], classify=False)
+    calls: list[bool] = []
+
+    def fake_map(ws: Path, *, llm: Any, include_dossiers: bool = False, **kwargs: Any) -> dict[str, Any]:
+        calls.append(include_dossiers)
+        payload = {
+            "ok": True,
+            "chunks": [{"chunk_id": "c1", "file": "resource/text/business/handbook.md", "scope": "in_scope", "items": [], "rules": [], "metrics": []}],
+            "include_dossiers": include_dossiers,
+        }
+        (ws / ".modeling-state").mkdir(parents=True, exist_ok=True)
+        (ws / ".modeling-state" / "stage1_map.json").write_text(json.dumps(payload), encoding="utf-8")
+        return payload
+
+    monkeypatch.setattr(engine, "map_extract_chunks_concurrent", fake_map)
+    r1 = engine.run_stage1_map_extract(sid, include_dossiers=False, llm=object())  # type: ignore[arg-type]
+    r2 = engine.run_stage1_map_extract(sid, include_dossiers=False, llm=object())  # type: ignore[arg-type]
+    r3 = engine.run_stage1_map_extract(sid, include_dossiers=True, llm=object())  # type: ignore[arg-type]
+    assert r1["ok"] and r2.get("cached") is True
+    assert r3.get("cached") is not True
+    assert calls == [False, True]

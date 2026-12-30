@@ -35,6 +35,8 @@ class ResolvedModelConfig:
     custom_headers: dict[str, str] = field(default_factory=dict)
     timeout: float = 180.0
     verify_ssl: bool = False
+    default_temperature: float | None = None
+    default_max_tokens: int | None = None
 
 
 _PLACEHOLDER_MODELS = {"your-model-name", "model-name", "placeholder"}
@@ -81,34 +83,7 @@ def _extract_client_cfg(entry: dict[str, Any]) -> ResolvedModelConfig | None:
     )
 
 
-def resolve_session_model_config(
-    session_id: str | None = None,
-    *,
-    api_base: str | None = None,
-    api_key: str | None = None,
-    model_name: str | None = None,
-    client_provider: str | None = None,
-) -> ResolvedModelConfig:
-    """Resolve the active LLM configuration for ``session_id`` from WorkSwarm config."""
-    if api_base and model_name:
-        return ResolvedModelConfig(
-            api_base=api_base.strip().rstrip("/"),
-            api_key=(api_key or "").strip(),
-            model_name=model_name.strip(),
-            client_provider=(client_provider or "OpenAI").strip() or "OpenAI",
-        )
-
-    env_base = os.getenv("MODELING_LLM_API_BASE", "").strip()
-    env_model = os.getenv("MODELING_LLM_MODEL", "").strip()
-    if env_base and env_model:
-        return ResolvedModelConfig(
-            api_base=env_base.rstrip("/"),
-            api_key=os.getenv("MODELING_LLM_API_KEY", "").strip(),
-            model_name=env_model,
-            client_provider=os.getenv("MODELING_LLM_PROVIDER", "OpenAI").strip() or "OpenAI",
-        )
-
-    # Ensure WorkSwarm .env is loaded when tools run outside full server bootstrap
+def _collect_model_candidates(session_id: str | None = None) -> list[dict[str, Any]]:
     try:
         from dotenv import load_dotenv
         from jiuwenswarm.common.utils import get_env_file
@@ -119,24 +94,15 @@ def resolve_session_model_config(
     except Exception:
         pass
 
-    # 1. Try per-session selected model from metadata.json
-    selection = None
-    if session_id:
-        try:
-            selection = get_session_model_selection(session_id)
-        except Exception:
-            selection = None
-
     candidates: list[dict[str, Any]] = []
     try:
-        candidates = get_available_models(session_id=session_id)
+        candidates = list(get_available_models(session_id=session_id) or [])
     except Exception:
         try:
-            candidates = get_default_models()
+            candidates = list(get_default_models() or [])
         except Exception:
             candidates = []
 
-    # Also include logged-in user's active WorkSwarm models when available
     try:
         from jiuwenswarm.common.auth.model_catalog import (
             get_auth_service,
@@ -151,6 +117,121 @@ def resolve_session_model_config(
                 candidates = [*candidates, *login_entries]
     except Exception:
         pass
+    return candidates
+
+
+def list_available_model_options(session_id: str | None = None) -> list[dict[str, Any]]:
+    """Return non-secret model choices from WorkSwarm's configured model pool."""
+    options: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in _collect_model_candidates(session_id=session_id):
+        resolved = _extract_client_cfg(entry)
+        if resolved is None:
+            continue
+        key = resolved.model_name
+        if key in seen:
+            continue
+        seen.add(key)
+        alias = str(entry.get("alias") or "").strip() if isinstance(entry, dict) else ""
+        options.append(
+            {
+                "model_name": resolved.model_name,
+                "alias": alias or resolved.model_name,
+                "provider": resolved.client_provider,
+                "is_default": bool(isinstance(entry, dict) and entry.get("is_default") is True),
+            }
+        )
+    return options
+
+
+def _lookup_expert_override(expert_id: str | None) -> dict[str, Any]:
+    if not expert_id:
+        return {}
+    try:
+        from jiuwenswarm.extensions.modeling_studio.backend import store as state_store
+
+        overrides = state_store.load_expert_models()
+        entry = overrides.get(str(expert_id).strip())
+        return dict(entry) if isinstance(entry, dict) else {}
+    except Exception:
+        return {}
+
+
+def _apply_override_params(cfg: ResolvedModelConfig, override: dict[str, Any]) -> ResolvedModelConfig:
+    if not override:
+        return cfg
+    temp = override.get("temperature")
+    mt = override.get("max_tokens")
+    if temp is None and mt is None:
+        return cfg
+    return ResolvedModelConfig(
+        api_base=cfg.api_base,
+        api_key=cfg.api_key,
+        model_name=cfg.model_name,
+        client_provider=cfg.client_provider,
+        endpoint_profile=cfg.endpoint_profile,
+        custom_headers=cfg.custom_headers,
+        timeout=cfg.timeout,
+        verify_ssl=cfg.verify_ssl,
+        default_temperature=float(temp) if temp is not None else cfg.default_temperature,
+        default_max_tokens=int(mt) if mt is not None else cfg.default_max_tokens,
+    )
+
+
+def resolve_session_model_config(
+    session_id: str | None = None,
+    *,
+    expert_id: str | None = None,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    model_name: str | None = None,
+    client_provider: str | None = None,
+) -> ResolvedModelConfig:
+    """Resolve the active LLM configuration for ``session_id`` from WorkSwarm config."""
+    if api_base and model_name:
+        return ResolvedModelConfig(
+            api_base=api_base.strip().rstrip("/"),
+            api_key=(api_key or "").strip(),
+            model_name=model_name.strip(),
+            client_provider=(client_provider or "OpenAI").strip() or "OpenAI",
+        )
+
+    expert_override = _lookup_expert_override(expert_id)
+    wanted_expert_model = str(expert_override.get("model_name") or "").strip()
+
+    env_base = os.getenv("MODELING_LLM_API_BASE", "").strip()
+    env_model = os.getenv("MODELING_LLM_MODEL", "").strip()
+    if env_base and (env_model or wanted_expert_model):
+        return _apply_override_params(
+            ResolvedModelConfig(
+                api_base=env_base.rstrip("/"),
+                api_key=os.getenv("MODELING_LLM_API_KEY", "").strip(),
+                model_name=wanted_expert_model or env_model,
+                client_provider=os.getenv("MODELING_LLM_PROVIDER", "OpenAI").strip() or "OpenAI",
+            ),
+            expert_override,
+        )
+
+    candidates = _collect_model_candidates(session_id=session_id)
+
+    # 0. Try per-expert model override from expert_models.json (matched against WorkSwarm model pool)
+    if wanted_expert_model and candidates:
+        for entry in candidates:
+            mcc = entry.get("model_client_config") if isinstance(entry, dict) else None
+            e_name = str((mcc or {}).get("model_name") or "").strip()
+            e_alias = str(entry.get("alias") or "").strip()
+            if wanted_expert_model in (e_name, e_alias):
+                resolved = _extract_client_cfg(entry)
+                if resolved is not None:
+                    return _apply_override_params(resolved, expert_override)
+
+    # 1. Try per-session selected model from metadata.json
+    selection = None
+    if session_id:
+        try:
+            selection = get_session_model_selection(session_id)
+        except Exception:
+            selection = None
 
     if selection is not None and candidates:
         sel_name = str(getattr(selection, "model_name", "") or "").strip()
@@ -162,20 +243,20 @@ def resolve_session_model_config(
             if (sel_alias and e_alias == sel_alias) or (sel_name and e_name == sel_name):
                 resolved = _extract_client_cfg(entry)
                 if resolved is not None:
-                    return resolved
+                    return _apply_override_params(resolved, expert_override)
 
     # 2. Prefer explicit is_default=True entry
     for entry in candidates:
         if isinstance(entry, dict) and entry.get("is_default") is True:
             resolved = _extract_client_cfg(entry)
             if resolved is not None:
-                return resolved
+                return _apply_override_params(resolved, expert_override)
 
     # 3. First valid configured model entry
     for entry in candidates:
         resolved = _extract_client_cfg(entry)
         if resolved is not None:
-            return resolved
+            return _apply_override_params(resolved, expert_override)
 
     raise RuntimeError(
         "未检测到可用的大模型配置。请先在 WorkSwarm 设置页配置默认模型后再运行建模并发工具。"
@@ -254,12 +335,14 @@ class SessionLLMClient:
         self,
         session_id: str | None = None,
         *,
+        expert_id: str | None = None,
         config: ResolvedModelConfig | None = None,
         max_retries: int = 4,
         cancel_event: threading.Event | None = None,
     ) -> None:
         self.session_id = session_id
-        self.config = config or resolve_session_model_config(session_id)
+        self.expert_id = expert_id
+        self.config = config or resolve_session_model_config(session_id, expert_id=expert_id)
         self.max_retries = max(1, int(max_retries))
         self.cancel_event = cancel_event or threading.Event()
         self._lock = threading.Lock()
@@ -274,6 +357,23 @@ class SessionLLMClient:
             timeout=httpx.Timeout(self.config.timeout, connect=20.0),
             verify=self.config.verify_ssl,
             limits=limits,
+        )
+
+    @classmethod
+    def for_expert(
+        cls,
+        session_id: str | None,
+        expert_id: str,
+        *,
+        max_retries: int = 4,
+        cancel_event: threading.Event | None = None,
+    ) -> "SessionLLMClient":
+        """Build an LLM client resolved with per-expert override (falling back to session default)."""
+        return cls(
+            session_id,
+            expert_id=expert_id,
+            max_retries=max_retries,
+            cancel_event=cancel_event,
         )
 
     def close(self) -> None:
@@ -328,17 +428,21 @@ class SessionLLMClient:
             "max_tokens": max_tokens,
         }
         lower_model = self.config.model_name.lower()
-        disable_thinking = any(tok in lower_model for tok in ("glm-5", "glm-4", "qwen3"))
-        if disable_thinking:
+        if any(tok in lower_model for tok in ("glm-5", "glm-4", "doubao")):
+            payload["thinking"] = {"type": "disabled"}
+        elif "qwen3" in lower_model:
             payload["enable_thinking"] = False
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
         resp = self._http.post(url, headers=headers, json=payload)
         # Gracefully degrade optional extension params rejected by strict gateways
-        if resp.status_code == 400 and ("response_format" in payload or "enable_thinking" in payload):
+        if resp.status_code == 400 and (
+            "response_format" in payload or "enable_thinking" in payload or "thinking" in payload
+        ):
             payload.pop("response_format", None)
             payload.pop("enable_thinking", None)
+            payload.pop("thinking", None)
             resp = self._http.post(url, headers=headers, json=payload)
         resp.raise_for_status()
         data = resp.json()
@@ -406,6 +510,10 @@ class SessionLLMClient:
         max_tokens: int = 4096,
         json_mode: bool = False,
     ) -> str:
+        if self.config.default_temperature is not None:
+            temperature = self.config.default_temperature
+        if self.config.default_max_tokens is not None:
+            max_tokens = self.config.default_max_tokens
         last_err: Exception | None = None
         for attempt in range(self.max_retries):
             if self.cancel_event.is_set():

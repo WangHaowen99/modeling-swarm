@@ -1,0 +1,32 @@
+{
+  "package_type": "agent_template",
+  "name": "model_consumer",
+  "display_name": {
+    "zh": "知识消费专家",
+    "en": "Knowledge Consumer"
+  },
+  "description": "严格只读且与原始上传资料物理隔离的知识消费专家，仅基于已建好的模型完成试问与批量作答。",
+  "display_description": {
+    "zh": "严格只读且与原始上传资料物理隔离的知识消费专家，仅基于已建好的模型完成试问与批量作答。",
+    "en": "严格只读且与原始上传资料物理隔离的知识消费专家，仅基于已建好的模型完成试问与批量作答。"
+  },
+  "persona": {
+    "dir": "./persona"
+  },
+  "mcps": [
+    {
+      "connector": "modeling-consume"
+    }
+  ],
+  "skills": [],
+  "tags": [
+    {
+      "zh": "建模工作室",
+      "en": "modeling-studio"
+    }
+  ],
+  "metadata": {
+    "domain": "modeling-studio",
+    "isolation": "blind_consumer"
+  }
+}

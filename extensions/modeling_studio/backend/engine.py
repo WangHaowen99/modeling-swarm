@@ -8,6 +8,7 @@ inside the current WorkSwarm session workspace.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import re
 import shutil
@@ -35,6 +36,7 @@ from jiuwenswarm.extensions.modeling_studio.backend.core.compute_ops import (
 from jiuwenswarm.extensions.modeling_studio.backend.core.concurrent_ops import (
     batch_generate_artifacts_concurrent,
     batch_heal_artifacts_concurrent,
+    finish_progress_if_running,
     load_progress,
     map_extract_chunks_concurrent,
     reconcile_stage1_inventory,
@@ -57,12 +59,13 @@ from jiuwenswarm.extensions.modeling_studio.backend.core.metamodel import (
     check_single_artifact,
     check_workspace,
     freeze_symbol_table,
+    resolve_table_data_source,
+    sanitize_artifact_name,
 )
-from jiuwenswarm.extensions.modeling_studio.backend.core.rail_state import (
-    is_write_path_allowed,
-    load_rail_state,
+from jiuwenswarm.extensions.modeling_studio.backend.core.workspace_guard import (
+    is_workspace_writable_path,
+    load_guard_audit,
     record_blocked_write,
-    transition_rail_stage,
 )
 from jiuwenswarm.extensions.modeling_studio.backend.core.runtime import (
     open_readonly_snapshot,
@@ -72,6 +75,7 @@ from jiuwenswarm.extensions.modeling_studio.backend.core.schema_profiler import 
 )
 from jiuwenswarm.extensions.modeling_studio.backend.core.session_llm import (
     SessionLLMClient,
+    list_available_model_options,
 )
 from jiuwenswarm.extensions.modeling_studio.backend.core.evolution_flywheel import (
     build_dev_eval_gate_for_file,
@@ -105,7 +109,7 @@ _KIND_LABELS = {
 
 _BUCKET_META = {
     "global_backbone": ("全文精读", "accent", "全局流程、核心规则与业务口径，完整逐行阅读"),
-    "entity_dossier_cluster": ("批量提要点", "purple", "同结构单点档案，自动提炼要点卡并保留原文行号"),
+    "entity_dossier_cluster": ("批量提要点", "purple", "同类单份资料，自动提炼资料摘要并保留原文行号"),
     "inline_catalog": ("批量清单", "purple", "单文档含大量同类产品或条目，自动全量提取入库"),
     "noise_or_reference": ("忽略无关页", "muted", "纯目录页、封面或辅助说明（仍保留原文可查）"),
     "noise_or_boilerplate": ("忽略无关页", "muted", "纯目录页、封面或辅助说明（仍保留原文可查）"),
@@ -120,55 +124,18 @@ _ISSUE_CODE_LABELS = {
     "MISSING_LINE_ANCHOR": "缺少原文出处",
     "OUT_OF_RANGE_LINE_ANCHOR": "原文行号越界",
     "UNVERIFIED_SOURCE_FILE": "出处文件缺失",
-    "INVALID_JSONL": "实例记录格式异常",
+    "INVALID_JSONL": "业务实例记录格式异常",
     "MISSING_RELATION_TARGET": "关联对象未登记",
     "LOW_ITEM_RECALL": "原文条目有遗漏",
-    "ABOX_RUNTIME_BINDING": "实例含禁止的运行态绑定",
-    "ABOX_MISSING_FIELD": "实例缺少必填字段",
-    "ABOX_MISSING_PROVENANCE": "实例缺少原文出处",
-    "ABOX_DANGLING_FK": "实例关联外键悬空",
-    "ABOX_MISSING_INDEX": "实例检索索引未生成",
-    "COMPUTE_ANTICHEAT": "计算代码触发反作弊拦截",
-    "COMPUTE_VERIFY_FAILED": "计算模块试算校验未通过",
-    "COMPUTE_NO_SNAPSHOT": "缺少数据快照跳过试算",
+    "ABOX_RUNTIME_BINDING": "业务实例含禁止的运行态绑定",
+    "ABOX_MISSING_FIELD": "业务实例缺少必填字段",
+    "ABOX_MISSING_PROVENANCE": "业务实例缺少原文出处",
+    "ABOX_DANGLING_FK": "业务实例关联无效",
+    "ABOX_MISSING_INDEX": "业务实例检索索引未生成",
+    "COMPUTE_ANTICHEAT": "计算代码触发防作弊拦截",
+    "COMPUTE_VERIFY_FAILED": "计算步骤试算校验未通过",
+    "COMPUTE_NO_SNAPSHOT": "缺少只读数据副本，跳过试算",
 }
-
-_EXPERT_CATALOG: dict[str, dict[str, str]] = {
-    "spec_reader": {"id": "spec_reader", "name": "规程深读员", "role": "文档精读与要点摘录"},
-    "data_explorer": {"id": "data_explorer", "name": "数据探查员", "role": "数据表结构与关联核实"},
-    "model_architect": {"id": "model_architect", "name": "模型架构师", "role": "对象划分与模型生成"},
-    "compute_engineer": {"id": "compute_engineer", "name": "计算工程师", "role": "定量公式与计算拆解"},
-    "review_auditor": {"id": "review_auditor", "name": "复核评审员", "role": "独立边界审核与质检"},
-    "model_consumer": {"id": "model_consumer", "name": "模型消费专家", "role": "隔离只读试问与批量作答"},
-    "result_verifier": {"id": "result_verifier", "name": "结果验真员", "role": "独立批卷与一致性校验"},
-}
-
-
-def _recommend_active_experts(
-    classification: dict[str, Any],
-    schema_profile: dict[str, Any],
-    *,
-    dossier_count: int = 0,
-) -> list[dict[str, str]]:
-    """Dynamically pick participating experts strictly from uploaded corpus signals."""
-    docs = classification.get("documents") or []
-    has_tables = int(schema_profile.get("table_count") or 0) > 0
-    formula_heavy = any(float(d.get("formula_line_ratio") or 0.0) >= 0.08 for d in docs)
-    has_compute = formula_heavy or dossier_count >= 2 or sum(
-        1 for d in docs if d.get("stage0_role") == "entity_dossier_cluster"
-    ) >= 2
-
-    chosen = ["spec_reader"]
-    if has_tables:
-        chosen.append("data_explorer")
-    chosen.append("model_architect")
-    if has_compute:
-        chosen.append("compute_engineer")
-    chosen.append("review_auditor")
-    if has_compute:
-        chosen.append("result_verifier")
-    return [dict(_EXPERT_CATALOG[k]) for k in chosen]
-
 
 def make_workswarm_card_markdown(card_type: str, data: dict[str, Any]) -> str:
     payload = json.dumps(
@@ -184,64 +151,190 @@ def get_session_workspace(session_id: str) -> Path:
     return ws
 
 
-def _default_steps(stage: str) -> list[dict[str, Any]]:
-    order = [
-        ("stage0", "资料整理与分类"),
-        ("stage1", "方案会诊与确认"),
-        ("stage2", "模型批量生成"),
-        ("stage3", "质量检查与修复"),
-        ("stage5", "经验补充与发布"),
-    ]
-    stage_idx = {
-        "idle": -1,
-        "stage0_pending": -1,
-        "stage1_map_reduce": 1,
-        "stage1_awaiting_blueprint": 1,
-        "stage2_generate": 2,
-        "stage3_verify": 3,
-        "stage3_heal": 3,
-        "stage5_optimize": 4,
-        "published": 5,
-    }.get(stage, 0)
+def _is_healable_artifact(rel_path: str) -> bool:
+    """Only ontology markdown artifacts can be repaired by the markdown self-heal LLM."""
+    rel = str(rel_path or "").strip().lstrip("./")
+    parts = Path(rel).parts
+    return (
+        len(parts) >= 3
+        and parts[0] == "ontology"
+        and parts[1] in _KIND_LABELS
+        and parts[-1].endswith(".md")
+        and ".." not in parts
+    )
 
-    steps: list[dict[str, Any]] = []
-    for idx, (sid, label) in enumerate(order):
-        if idx < stage_idx:
-            status = "completed"
-        elif idx == stage_idx:
-            if stage in ("stage1_awaiting_blueprint", "stage5_optimize"):
-                status = "awaiting_input"
-            else:
-                status = "in_progress"
+
+def _load_json_if_exists(path: Path) -> Any:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _count_jsonl_rows(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    try:
+        return sum(1 for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip())
+    except OSError:
+        return 0
+
+
+def _open_llm_client(session_id: str, expert_id: str) -> SessionLLMClient:
+    """Resolve per-expert SessionLLMClient while staying compatible with monkeypatched test factories."""
+    factory = getattr(SessionLLMClient, "for_expert", None)
+    if callable(factory):
+        return factory(session_id, expert_id)
+    return SessionLLMClient(session_id=session_id)
+
+
+def compute_workspace_facts(ws: Path, state: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Compute objective, flow-free facts directly from workspace files and state."""
+    st = state if isinstance(state, dict) else {}
+    manifest = _load_json_if_exists(ws / "resource" / "corpus_manifest.json") or {}
+    schema_profile = _load_json_if_exists(ws / "resource" / "schema_profile.json") or {}
+    stats = manifest.get("business_stats") or {}
+
+    uploaded = st.get("uploaded_files") or []
+    doc_count = len(manifest.get("documents") or [])
+    table_count = int(schema_profile.get("table_count") or len(schema_profile.get("tables") or {}))
+    source_count = max(len(uploaded), doc_count + (1 if (table_count > 0 and doc_count == 0) else 0))
+    chunk_count = int(stats.get("total_chunks") or 0)
+
+    def _md_count(kind: str) -> int:
+        d = ws / "ontology" / kind
+        return len(list(d.glob("*.md"))) if d.is_dir() else 0
+
+    object_count = _md_count("object")
+    operation_count = _md_count("operation")
+    rule_count = _md_count("rule")
+    metric_count = _md_count("metric")
+    artifact_count = object_count + operation_count + rule_count + metric_count
+
+    instance_count = 0
+    inst_dir = ws / "instances"
+    if inst_dir.is_dir():
+        for jp in inst_dir.rglob("*.jsonl"):
+            instance_count += _count_jsonl_rows(jp)
+
+    compute_dir = ws / "compute"
+    compute_unit_count = len(list(compute_dir.glob("*/compute.yaml"))) if compute_dir.is_dir() else 0
+
+    bp = st.get("blueprint")
+    has_blueprint = isinstance(bp, dict) and any(
+        bp.get(k) for k in ("objects", "operations", "rules", "metrics")
+    )
+    blueprint_confirmed = bool(
+        (isinstance(bp, dict) and bp.get("confirmed"))
+        or (ws / ".modeling-state" / "symbol_table.json").is_file()
+    )
+
+    ev = st.get("evaluation") if isinstance(st.get("evaluation"), dict) else None
+    error_count = 0
+    warning_count = 0
+    if ev is None:
+        verify_status = "unverified"
+    else:
+        issues = ev.get("issues") or []
+        error_count = sum(1 for x in issues if isinstance(x, dict) and x.get("severity") == "error")
+        warning_count = sum(1 for x in issues if isinstance(x, dict) and x.get("severity") == "warning")
+        if ev.get("needs_reverify"):
+            verify_status = "stale"
+        elif ev.get("ok") is True and error_count == 0:
+            verify_status = "passed"
         else:
-            status = "pending"
-        steps.append({"id": sid, "content": label, "status": status})
-    return steps
+            verify_status = "issues"
+
+    pub = st.get("published") if isinstance(st.get("published"), dict) else None
+    is_published = bool(pub and pub.get("action") == "publish")
+    publish_status = "published" if is_published else "draft"
+    published_version = str(pub.get("version") or "") if is_published else None
+
+    parts: list[str] = []
+    if source_count > 0:
+        parts.append(f"{source_count} 份资料")
+    if table_count > 0:
+        parts.append(f"{table_count} 张表")
+    if artifact_count > 0:
+        parts.append(f"{artifact_count} 项建模内容")
+    if instance_count > 0:
+        parts.append(f"{instance_count} 条实例")
+    if compute_unit_count > 0:
+        parts.append(f"{compute_unit_count} 计算步骤")
+    verify_labels = {
+        "passed": "校验通过",
+        "issues": f"待修 {error_count} 项",
+        "stale": "改动待复检",
+        "unverified": "未校验" if (artifact_count + instance_count + compute_unit_count) > 0 else "",
+    }
+    vl = verify_labels.get(verify_status, "")
+    if vl:
+        parts.append(vl)
+    if is_published and published_version:
+        parts.append(f"已发布 {published_version}")
+
+    total_artifacts = artifact_count + instance_count + compute_unit_count
+    return {
+        "has_sources": source_count > 0 or table_count > 0,
+        "has_artifacts": total_artifacts > 0,
+        "verified": verify_status != "unverified",
+        "verify_ok": (verify_status == "passed") if verify_status != "unverified" else None,
+        "needs_reverify": verify_status == "stale",
+        "published": is_published,
+        "source_count": source_count,
+        "table_count": table_count,
+        "chunk_count": chunk_count,
+        "object_count": object_count,
+        "operation_count": operation_count,
+        "rule_count": rule_count,
+        "metric_count": metric_count,
+        "artifact_count": artifact_count,
+        "instance_count": instance_count,
+        "compute_unit_count": compute_unit_count,
+        "has_blueprint": has_blueprint,
+        "blueprint_confirmed": blueprint_confirmed,
+        "verify_status": verify_status,
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "publish_status": publish_status,
+        "published_version": published_version,
+        "summary_text": " · ".join(parts) if parts else "工作区就绪，等待上传资料或开始建模",
+    }
 
 
-def _task_status_for_stage(stage: str) -> str:
-    if stage == "published":
-        return "completed"
-    if stage in ("stage1_awaiting_blueprint", "stage5_optimize"):
-        return "awaiting_input"
-    if stage in ("idle", "stage0_pending"):
-        return "pending"
-    return "in_progress"
+def _derive_status_from_facts(facts: dict[str, Any]) -> str:
+    """Coarse descriptive label derived purely from workspace facts (never a gate)."""
+    if facts.get("publish_status") == "published":
+        return "published"
+    if facts.get("verify_status") == "passed":
+        return "verified"
+    if (
+        facts.get("artifact_count", 0) > 0
+        or facts.get("instance_count", 0) > 0
+        or facts.get("compute_unit_count", 0) > 0
+        or facts.get("source_count", 0) > 0
+        or facts.get("has_blueprint")
+    ):
+        return "active"
+    return "idle"
 
 
 def _empty_state(session_id: str) -> dict[str, Any]:
+    ws = get_session_workspace(session_id)
+    facts = compute_workspace_facts(ws, {})
     return {
         "session_id": session_id,
         "active": False,
         "stage": "idle",
-        "task_status": "pending",
         "model_name": "业务建模工作区",
         "target_version": "v0.1.0",
         "task_goal": "",
-        "workspace_dir": str(get_session_workspace(session_id)),
+        "workspace_dir": str(ws),
         "uploaded_files": [],
-        "steps": _default_steps("idle"),
-        "rail_state": None,
+        "workspace_facts": facts,
+        "guard_audit": [],
         "progress": None,
         "run_summary": None,
         "analysis": None,
@@ -257,27 +350,25 @@ def _empty_state(session_id: str) -> dict[str, Any]:
     }
 
 
-def _load_json_if_exists(path: Path) -> Any:
-    if not path.is_file():
-        return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+def _refresh_state_facts(ws: Path, state: dict[str, Any]) -> dict[str, Any]:
+    facts = compute_workspace_facts(ws, state)
+    state["workspace_facts"] = facts
+    state["stage"] = _derive_status_from_facts(facts)
+    state["workspace_dir"] = str(ws)
+    state["guard_audit"] = load_guard_audit(ws)[-10:]
+    for legacy_key in ("steps", "rail_state", "task_status"):
+        state.pop(legacy_key, None)
+    return state
 
 
 def get_session_state(session_id: str) -> dict[str, Any]:
-    """Read-only fetch of persisted modeling state (never fabricates preset data)."""
+    """Read-only fetch of persisted modeling state enriched with live workspace facts."""
     loaded = state_store.load_session_state(session_id)
+    ws = get_session_workspace(session_id)
     if loaded is None:
         return _empty_state(session_id)
-    ws = get_session_workspace(session_id)
-    loaded["workspace_dir"] = str(ws)
-    loaded["rail_state"] = load_rail_state(ws)
     loaded["progress"] = load_progress(ws)
     loaded["run_summary"] = _load_json_if_exists(ws / ".modeling-state" / "run_summary.json")
-    loaded["steps"] = _default_steps(loaded.get("stage", "idle"))
-    loaded["task_status"] = _task_status_for_stage(loaded.get("stage", "idle"))
     fw_hist = load_flywheel_history(ws)
     dev_suite = load_dev_eval_suite(ws)
     if fw_hist is not None or dev_suite is not None:
@@ -291,7 +382,130 @@ def get_session_state(session_id: str) -> dict[str, Any]:
             }
         ev["has_dev_suite"] = dev_suite is not None
         loaded["evaluation"] = ev
+    _refresh_state_facts(ws, loaded)
     return loaded
+
+
+def is_modeling_session(
+    session_id: str,
+    *,
+    agent_group_name: str | None = None,
+    agent_group_tags: list[str] | None = None,
+) -> bool:
+    """Detect whether a session belongs to Modeling Studio without hardcoding modeling_team."""
+    if agent_group_tags:
+        lower_tags = {str(t or "").strip().lower() for t in agent_group_tags}
+        if MODELING_PLUGIN_ID in lower_tags or "modeling_studio" in lower_tags:
+            return True
+    if agent_group_name:
+        gn = str(agent_group_name).strip().lower()
+        if gn in ("modeling_team", "modeling-studio", "modeling_studio"):
+            return True
+    if not session_id:
+        return False
+    loaded = state_store.load_session_state(session_id)
+    if isinstance(loaded, dict) and loaded.get("active"):
+        return True
+    ws = state_store.get_session_dir(session_id) / "workspace"
+    if (ws / ".modeling-state").is_dir() or (ws / "ontology").is_dir():
+        return True
+    return False
+
+
+_DEFAULT_EXPERT_SLOTS: tuple[tuple[str, str], ...] = (
+    ("leader", "建模负责人"),
+    ("data_explorer", "数据探查员"),
+    ("spec_reader", "资料研读员"),
+    ("model_architect", "模型架构师"),
+    ("compute_engineer", "计算工程师"),
+    ("review_auditor", "质量复核员"),
+    ("result_verifier", "结果核验员"),
+    ("model_consumer", "知识消费专家"),
+)
+
+
+def _format_expert_models_response(
+    saved: dict[str, dict[str, Any]],
+    *,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    raw_opts = list_available_model_options(session_id=session_id)
+    available_models = [
+        {
+            "id": str(o.get("model_name") or ""),
+            "name": str(o.get("alias") or o.get("model_name") or ""),
+            "model_name": str(o.get("model_name") or ""),
+            "provider": str(o.get("provider") or ""),
+            "is_default": bool(o.get("is_default")),
+        }
+        for o in raw_opts
+        if o.get("model_name")
+    ]
+    experts: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for eid, label in _DEFAULT_EXPERT_SLOTS:
+        seen_ids.add(eid)
+        entry = saved.get(eid) or {}
+        experts.append(
+            {
+                "id": eid,
+                "label": label,
+                "model": str(entry.get("model_name") or ""),
+                "is_default": True,
+            }
+        )
+    for eid, entry in saved.items():
+        if eid in seen_ids:
+            continue
+        experts.append(
+            {
+                "id": eid,
+                "label": eid,
+                "model": str((entry or {}).get("model_name") or ""),
+                "is_default": False,
+            }
+        )
+    return {
+        "ok": True,
+        "available_models": available_models,
+        "expert_models": saved,
+        "experts": experts,
+        "config_path": str(state_store.expert_models_file_path()),
+    }
+
+
+def get_expert_models_payload(session_id: str | None = None) -> dict[str, Any]:
+    """Return available WorkSwarm model choices + saved per-expert model overrides (zero secrets)."""
+    return _format_expert_models_response(state_store.load_expert_models(), session_id=session_id)
+
+
+def update_expert_models(
+    expert_models: dict[str, Any],
+    *,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    """Persist sanitized per-expert model overrides (never stores credentials/endpoints)."""
+    saved = state_store.save_expert_models(expert_models)
+    return _format_expert_models_response(saved, session_id=session_id)
+
+
+def _compute_files_fingerprint(files: list[Path]) -> str:
+    """Deterministic SHA-256 fingerprint over uploaded files for idempotent source preparation."""
+    h = hashlib.sha256()
+    for f in sorted(files, key=lambda p: p.name):
+        st = f.stat()
+        h.update(f.name.encode("utf-8", errors="ignore"))
+        h.update(b"\x00")
+        h.update(str(st.st_size).encode("ascii"))
+        h.update(b"\x00")
+        with f.open("rb") as fh:
+            while True:
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+        h.update(b"\n")
+    return h.hexdigest()
 
 
 def discover_session_uploaded_files(
@@ -465,11 +679,7 @@ def ingest_session_sources(
             }
         )
 
-    active_experts = _recommend_active_experts(
-        classification,
-        schema_profile,
-        dossier_count=len(role_files.get("entity_dossier_cluster") or []),
-    )
+
 
     db_tables = [
         {
@@ -489,19 +699,10 @@ def ingest_session_sources(
     if schema_profile.get("discovered_value_joins"):
         summary_parts.append(f"{len(schema_profile['discovered_value_joins'])} 处跨表关联")
 
-    rail = transition_rail_stage(
-        ws,
-        "stage1_map_reduce",
-        allowed_write_paths=[],
-        write_scope_enabled=True,
-    )
-
     state = state_store.load_session_state(session_id) or _empty_state(session_id)
     state.update(
         {
             "active": True,
-            "stage": "stage1_map_reduce",
-            "task_status": _task_status_for_stage("stage1_map_reduce"),
             "task_goal": task_goal or state.get("task_goal") or "",
             "model_name": state.get("model_name") or (Path(files[0]).stem + " 业务模型"),
             "workspace_dir": str(ws),
@@ -513,8 +714,7 @@ def ingest_session_sources(
                 }
                 for f in files
             ],
-            "rail_state": rail,
-            "steps": _default_steps("stage1_map_reduce"),
+            "evaluation": None,
             "analysis": {
                 "elapsed_ms": elapsed_ms,
                 "total_files": total_files,
@@ -524,7 +724,6 @@ def ingest_session_sources(
                 "summary": " · ".join(summary_parts),
                 "routed": False,
                 "parameter_cards_count": 0,
-                "active_experts": active_experts,
                 "buckets": buckets,
                 "db_profile": {
                     "table_count": len(db_tables),
@@ -535,15 +734,14 @@ def ingest_session_sources(
             },
         }
     )
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
 
     return {
         "ok": True,
         "session_id": session_id,
-        "stage": "stage1_map_reduce",
         "workspace_dir": str(ws),
         "summary": state["analysis"]["summary"],
-        "recommended_experts": active_experts,
         "documents": [
             {
                 "file": d["file"],
@@ -585,7 +783,7 @@ def route_session_corpus(
     """Stage 0.5: 4-class LLM role routing + concurrent Parameter Card distillation."""
     ws = get_session_workspace(session_id)
     owns_llm = llm is None
-    client = llm or SessionLLMClient(session_id)
+    client = llm or _open_llm_client(session_id, "spec_reader")
     try:
         route = route_corpus_stage05(ws, llm=client, max_workers=max_workers)
     finally:
@@ -608,7 +806,7 @@ def route_session_corpus(
         label, tone, desc = _BUCKET_META[rkey]
         if rkey == "entity_dossier_cluster" and rfiles:
             comp = (route.get("stratification_summary") or {}).get("compression_ratio", 1.0)
-            desc = f"已提炼 {len(rfiles)} 张要点参数卡（压缩 {comp}×，保留逐行出处）"
+            desc = f"已提炼 {len(rfiles)} 份资料摘要（压缩 {comp} 倍，保留原文行号）"
         if rfiles:
             new_buckets.append(
                 {
@@ -626,29 +824,20 @@ def route_session_corpus(
         if old_b.get("key") == "structured_data":
             new_buckets.append(old_b)
 
-    schema_profile = _load_json_if_exists(ws / "resource" / "schema_profile.json") or {}
-    classification = _load_json_if_exists(ws / "resource" / "corpus_classification.json") or {}
-    active_experts = _recommend_active_experts(
-        classification,
-        schema_profile,
-        dossier_count=len(route.get("entity_dossier_docs") or []),
-    )
-
     analysis["buckets"] = new_buckets
     analysis["routed"] = True
     analysis["route_elapsed_s"] = route.get("elapsed_s", 0.0)
     analysis["parameter_cards_count"] = len(route.get("parameter_cards") or [])
-    analysis["active_experts"] = active_experts
     state["analysis"] = analysis
     state["progress"] = load_progress(ws)
     state["run_summary"] = _load_json_if_exists(ws / ".modeling-state" / "run_summary.json")
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
 
     return {
         "ok": True,
         "elapsed_s": route.get("elapsed_s", 0.0),
         "stratification_summary": route.get("stratification_summary"),
-        "recommended_experts": active_experts,
         "global_backbone_files": [d["file_name"] for d in route.get("global_backbone_docs") or []],
         "entity_dossier_files": [d["file_name"] for d in route.get("entity_dossier_docs") or []],
         "inline_catalog_files": [d["file_name"] for d in route.get("inline_catalog_docs") or []],
@@ -659,6 +848,103 @@ def route_session_corpus(
     }
 
 
+
+
+def prepare_session_sources(
+    session_id: str,
+    *,
+    file_paths: list[str] | None = None,
+    task_goal: str = "",
+    classify: bool = True,
+    max_workers: int = 8,
+    force: bool = False,
+    llm: SessionLLMClient | None = None,
+) -> dict[str, Any]:
+    """Idempotent one-shot source preparation (ingest + optional 4-class LLM routing)."""
+    ws = get_session_workspace(session_id)
+    files = discover_session_uploaded_files(session_id, file_paths)
+    if not files:
+        return {
+            "ok": False,
+            "error": "NO_UPLOADED_FILES",
+            "message": "当前会话尚未发现已上传的资料文件。请先上传任意文档或表格资料后再准备资料。",
+        }
+
+    fp = _compute_files_fingerprint(files)
+    fp_path = ws / ".modeling-state" / "source_fingerprint.json"
+    cached_meta = _load_json_if_exists(fp_path) or {}
+    manifest_exists = (ws / "resource" / "corpus_manifest.json").is_file()
+    already_ingested = (not force) and manifest_exists and cached_meta.get("fingerprint") == fp
+    already_classified = already_ingested and bool(cached_meta.get("classified"))
+
+    if already_ingested and (not classify or already_classified):
+        st = get_session_state(session_id)
+        analysis = st.get("analysis") or {}
+        return {
+            "ok": True,
+            "cached": True,
+            "classified": already_classified,
+            "fingerprint": fp,
+            "session_id": session_id,
+            "workspace_dir": str(ws),
+            "workspace_facts": st.get("workspace_facts"),
+            "summary": analysis.get("summary", ""),
+            "card_markdown": make_workswarm_card_markdown("analysis", {"session_id": session_id}),
+        }
+
+    ingest_res: dict[str, Any] | None = None
+    if not already_ingested:
+        ingest_res = ingest_session_sources(session_id, file_paths=file_paths, task_goal=task_goal)
+        if not ingest_res.get("ok"):
+            return ingest_res
+
+    route_res: dict[str, Any] | None = None
+    classified_now = already_classified
+    if classify and not already_classified:
+        route_res = route_session_corpus(session_id, max_workers=max_workers, llm=llm)
+        classified_now = bool(route_res.get("ok"))
+
+    route_file = ws / ".modeling-state" / "corpus_route.json"
+    route_fp = hashlib.sha256(route_file.read_bytes()).hexdigest() if route_file.is_file() else ""
+    fp_path.parent.mkdir(parents=True, exist_ok=True)
+    fp_path.write_text(
+        json.dumps(
+            {
+                "fingerprint": fp,
+                "route_fingerprint": route_fp,
+                "classified": classified_now,
+                "file_names": [f.name for f in files],
+                "updated_at": time.time(),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    st = get_session_state(session_id)
+    out: dict[str, Any] = {
+        "ok": True,
+        "cached": False,
+        "classified": classified_now,
+        "fingerprint": fp,
+        "session_id": session_id,
+        "workspace_dir": str(ws),
+        "workspace_facts": st.get("workspace_facts"),
+        "card_markdown": make_workswarm_card_markdown("analysis", {"session_id": session_id}),
+    }
+    if ingest_res:
+        out["ingest"] = {
+            k: v for k, v in ingest_res.items() if k not in ("card_markdown", "ok", "session_id", "workspace_dir")
+        }
+    if route_res:
+        out["routing"] = {
+            k: v for k, v in route_res.items() if k not in ("card_markdown", "ok")
+        }
+    return out
+
+
 def run_stage1_map_extract(
     session_id: str,
     *,
@@ -666,12 +952,43 @@ def run_stage1_map_extract(
     chunk_ids: list[str] | None = None,
     include_dossiers: bool = False,
     max_workers: int = 12,
+    force: bool = False,
     llm: SessionLLMClient | None = None,
 ) -> dict[str, Any]:
-    """Stage 1 Concurrent Map extraction across corpus chunks."""
+    """Concurrent Map extraction across corpus chunks (cached by source fingerprint when unchanged)."""
     ws = get_session_workspace(session_id)
+    fp_meta = _load_json_if_exists(ws / ".modeling-state" / "source_fingerprint.json") or {}
+    cur_fp = str(fp_meta.get("fingerprint") or "")
+    route_file = ws / ".modeling-state" / "corpus_route.json"
+    cur_route_fp = hashlib.sha256(route_file.read_bytes()).hexdigest() if route_file.is_file() else ""
+    s1_path = ws / ".modeling-state" / "stage1_map.json"
+    if (
+        not force
+        and not chunk_ids
+        and cur_fp
+        and s1_path.is_file()
+    ):
+        prev_s1 = _load_json_if_exists(s1_path)
+        if (
+            isinstance(prev_s1, dict)
+            and prev_s1.get("source_fingerprint") == cur_fp
+            and prev_s1.get("route_fingerprint", "") == cur_route_fp
+            and bool(prev_s1.get("include_dossiers", False)) == bool(include_dossiers)
+        ):
+            return {
+                "ok": True,
+                "cached": True,
+                "chunks_total": prev_s1.get("chunks_total", 0),
+                "in_scope_chunks": prev_s1.get("in_scope_chunks", 0),
+                "items_total": prev_s1.get("items_total", 0),
+                "rules_total": prev_s1.get("rules_total", 0),
+                "metrics_total": prev_s1.get("metrics_total", 0),
+                "domain_groups": prev_s1.get("domain_groups") or [],
+                "elapsed_s": 0.0,
+            }
+
     owns_llm = llm is None
-    client = llm or SessionLLMClient(session_id)
+    client = llm or _open_llm_client(session_id, "spec_reader")
     try:
         res = map_extract_chunks_concurrent(
             ws,
@@ -698,7 +1015,18 @@ def run_stage1_map_extract(
         }
         state["analysis"] = analysis
         state["progress"] = load_progress(ws)
+        if cur_fp and s1_path.is_file():
+            try:
+                s1_obj = json.loads(s1_path.read_text(encoding="utf-8"))
+                if isinstance(s1_obj, dict):
+                    s1_obj["source_fingerprint"] = cur_fp
+                    s1_obj["route_fingerprint"] = cur_route_fp
+                    s1_obj["include_dossiers"] = bool(include_dossiers)
+                    s1_path.write_text(json.dumps(s1_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            except Exception:
+                pass
         state["run_summary"] = _load_json_if_exists(ws / ".modeling-state" / "run_summary.json")
+        _refresh_state_facts(ws, state)
         state_store.save_session_state(session_id, state)
     return res
 
@@ -724,7 +1052,7 @@ def run_stage2_batch_generate(
         state_store.save_session_state(session_id, st_live)
 
     owns_llm = llm is None
-    client = llm or SessionLLMClient(session_id)
+    client = llm or _open_llm_client(session_id, "model_architect")
     try:
         res = batch_generate_artifacts_concurrent(
             ws,
@@ -735,6 +1063,9 @@ def run_stage2_batch_generate(
             max_workers=max_workers,
             on_progress_flush=_flush_live_view,
         )
+    except Exception:
+        finish_progress_if_running(ws, phase="stage2_generate_done", label="知识生成已中断")
+        raise
     finally:
         if owns_llm:
             client.close()
@@ -754,14 +1085,18 @@ def run_stage2_batch_generate(
             steps.append({"title": "业务操作与指标", "detail": f"{op_n} 项操作 · {mt_n} 项衡量指标"})
         mv["build_summary"] = {
             "elapsed_s": res.get("elapsed_s", 0.0),
-            "steps": steps or [{"title": "并发批量生成", "detail": f"共 {res.get('generated_count', 0)} 份"}],
+            "steps": steps or [{"title": "知识生成", "detail": f"共 {res.get('generated_count', 0)} 份"}],
             "checks": [],
             "headline": f"{state.get('model_name') or '业务模型'} 初版已生成（共 {res.get('generated_count', 0)} 份）",
             "desc": "即将进行独立质量检查，核对结构规范、关联完整性与原文出处。",
         }
+    if res.get("generated_count", 0) > 0 and isinstance(state.get("evaluation"), dict):
+        state["evaluation"]["needs_reverify"] = True
+    state["active"] = True
     state["model_view"] = mv
     state["progress"] = load_progress(ws)
     state["run_summary"] = _load_json_if_exists(ws / ".modeling-state" / "run_summary.json")
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
     return res
 
@@ -776,15 +1111,24 @@ def run_stage3_batch_heal(
     """Stage 3 Bounded concurrent self-heal strictly inside the Rail write whitelist."""
     ws = get_session_workspace(session_id)
     state = state_store.load_session_state(session_id) or _empty_state(session_id)
-    rail_state = load_rail_state(ws)
     ev = state.get("evaluation") or {}
-    targets = list(target_files or rail_state.get("allowed_write_paths") or ev.get("failing_files") or [])
+    raw_targets = list(target_files or ev.get("failing_files") or [])
+    targets = [f for f in raw_targets if _is_healable_artifact(f)]
+    if not targets:
+        return {
+            "ok": True,
+            "blocked": False,
+            "elapsed_s": 0.0,
+            "healed_files": [],
+            "blocked_files": [],
+            "message": "当前没有可自动修复的本体文档报错文件。",
+        }
     symbol_table = _load_json_if_exists(ws / ".modeling-state" / "symbol_table.json") or state.get("symbol_table") or {}
     reconcile = reconcile_stage1_inventory(ws)
     missing_items = reconcile.get("missing_items") if reconcile.get("coverage_rate", 1.0) < 0.92 else None
 
     owns_llm = llm is None
-    client = llm or SessionLLMClient(session_id)
+    client = llm or _open_llm_client(session_id, "model_architect")
     try:
         res = batch_heal_artifacts_concurrent(
             ws,
@@ -795,24 +1139,29 @@ def run_stage3_batch_heal(
             missing_items=missing_items,
             max_workers=max_workers,
         )
+    except Exception:
+        finish_progress_if_running(ws, phase="stage3_heal_done", label="自动修复已中断")
+        raise
     finally:
         if owns_llm:
             client.close()
 
     state = state_store.load_session_state(session_id) or _empty_state(session_id)
-    heal_round = int(rail_state.get("heal_round") or 1)
     for d in res.get("diffs") or []:
         _record_diff_commit(
             state,
             d["rel_path"],
             d["old_text"],
             d["new_text"],
-            f"第{heal_round}轮修复",
+            "stage3_heal",
             ws=ws,
         )
+    if res.get("healed_files") and isinstance(state.get("evaluation"), dict):
+        state["evaluation"]["needs_reverify"] = True
     state["model_view"] = build_model_view_from_workspace(ws, state)
     state["progress"] = load_progress(ws)
     state["run_summary"] = _load_json_if_exists(ws / ".modeling-state" / "run_summary.json")
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
     return {
         "ok": res.get("ok", False),
@@ -830,7 +1179,7 @@ def read_chunk(session_id: str, chunk_id: str) -> dict[str, Any]:
     ws = get_session_workspace(session_id)
     manifest_path = ws / "resource" / "corpus_manifest.json"
     if not manifest_path.is_file():
-        return {"ok": False, "error": "尚未执行 Stage 0 资料入库（modeling_ingest_sources）。"}
+        return {"ok": False, "error": "尚未完成资料整理（modeling_ingest_sources）。"}
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     target = next((c for c in manifest.get("chunks", []) if c["chunk_id"] == chunk_id), None)
     if target is None:
@@ -908,6 +1257,25 @@ def read_source_lines(
     }
 
 
+def read_modeling_artifact(session_id: str, rel_path: str) -> dict[str, Any]:
+    """Read-only fetch of one generated artifact's full text for the model-view entry panel."""
+    ws = get_session_workspace(session_id)
+    clean_rel = Path(str(rel_path or "").strip()).as_posix().lstrip("./")
+    if not clean_rel or ".." in Path(clean_rel).parts or Path(clean_rel).is_absolute():
+        return {"ok": False, "error": f"非法路径：{rel_path!r}"}
+    parts = Path(clean_rel).parts
+    if len(parts) < 2 or parts[0] not in ("ontology", "instances", "compute"):
+        return {"ok": False, "error": "仅允许读取模型产物文件。"}
+    dest = (ws / clean_rel).resolve()
+    if not dest.is_relative_to(ws) or not dest.is_file():
+        return {"ok": False, "error": f"未找到模型文件：{clean_rel}"}
+    try:
+        text = dest.read_text(encoding="utf-8", errors="ignore")
+    except OSError as exc:
+        return {"ok": False, "error": f"读取失败：{exc}"}
+    return {"ok": True, "file": clean_rel, "content": text[:80000]}
+
+
 def query_readonly_snapshot(
     session_id: str,
     sql: str,
@@ -917,7 +1285,7 @@ def query_readonly_snapshot(
     ws = get_session_workspace(session_id)
     db_path = ws / "resource" / "snapshot.sqlite"
     if not db_path.is_file():
-        return {"ok": False, "error": "当前会话工作区未包含结构化数据快照（snapshot.sqlite）。"}
+        return {"ok": False, "error": "当前会话工作区未包含只读数据副本（snapshot.sqlite）。"}
     cleaned = (sql or "").strip()
     if not cleaned:
         return {"ok": False, "error": "SQL 不能为空。"}
@@ -934,6 +1302,53 @@ def query_readonly_snapshot(
         conn.close()
 
 
+# Names of analytical/meta conclusions that must never become business rules or metrics.
+_META_ANALYSIS_NAME_RE = re.compile(
+    r"(红队|复核结论|硬伤|value_joins|语义聚类|语义键|空切片|补抽|字段画像|命名空间|跨表关联|外键确认|确认率|"
+    r"聚类分析|统计口径|中间结果|探查结论)"
+)
+_META_COUNT_NAME_RE = re.compile(r"\d+\s*(个|处|条|张|列)?\s*(业务对象|对象|规则|指标|切片|空切片|硬伤|关联点)")
+
+
+def _is_meta_analysis_item(name: str) -> bool:
+    text = str(name or "")
+    return bool(_META_ANALYSIS_NAME_RE.search(text) or _META_COUNT_NAME_RE.search(text))
+
+
+def _normalize_blueprint_items(
+    raw_items: Any,
+    *,
+    kind: str,
+    tables: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Sanitize blueprint item names, drop analysis-process leftovers, dedupe, resolve table sources.
+
+    Business rules/metrics must come from the uploaded material; analysis conclusions such as
+    "红队复核0硬伤/4中/4低" or "12处value_joins确认率100%" are process artifacts, not knowledge.
+    """
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in raw_items or []:
+        item = {"name": raw} if isinstance(raw, str) else (dict(raw) if isinstance(raw, dict) else None)
+        if not item:
+            continue
+        clean = sanitize_artifact_name(str(item.get("name") or ""))
+        if not clean:
+            continue
+        if kind != "object" and _is_meta_analysis_item(clean):
+            continue
+        if clean in seen:
+            continue
+        seen.add(clean)
+        item["name"] = clean
+        if kind == "object" and tables:
+            resolved = resolve_table_data_source(item, tables)
+            if resolved:
+                item["data_source"] = resolved
+        out.append(item)
+    return out
+
+
 def submit_blueprint_proposal(
     session_id: str,
     proposal: dict[str, Any],
@@ -943,10 +1358,12 @@ def submit_blueprint_proposal(
     state = state_store.load_session_state(session_id) or _empty_state(session_id)
 
     model_name = str(proposal.get("model_name") or state.get("model_name") or "业务领域模型").strip()
-    objects = proposal.get("objects") or []
-    operations = proposal.get("operations") or []
-    rules = proposal.get("rules") or []
-    metrics = proposal.get("metrics") or []
+    schema_profile = _load_json_if_exists(ws / "resource" / "schema_profile.json") or {}
+    tables = schema_profile.get("tables") or {}
+    objects = _normalize_blueprint_items(proposal.get("objects"), kind="object", tables=tables)
+    operations = _normalize_blueprint_items(proposal.get("operations"), kind="operation")
+    rules = _normalize_blueprint_items(proposal.get("rules"), kind="rule")
+    metrics = _normalize_blueprint_items(proposal.get("metrics"), kind="metric")
 
     # Normalize consultation members & handoffs from the real expert team
     raw_members = proposal.get("consultation_members") or []
@@ -1037,7 +1454,7 @@ def submit_blueprint_proposal(
         "segmentation_badge": str(proposal.get("segmentation_badge") or f"{len(objects)} 对象 / {len(rules)} 规则"),
         "segmentation_hint": str(
             proposal.get("segmentation_hint")
-            or "确认后将锁定统一名称并并发生成全部模型内容，每条规则都附原文出处。"
+            or "确认后将锁定术语表并生成全部知识内容，每条规则都附原文出处。"
         ),
         "segmentation_mode": str(proposal.get("segmentation_mode") or seg_options[0]["id"]),
         "segmentation_options": seg_options,
@@ -1052,25 +1469,15 @@ def submit_blueprint_proposal(
     draft_path.parent.mkdir(parents=True, exist_ok=True)
     draft_path.write_text(json.dumps(blueprint, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    rail = transition_rail_stage(
-        ws,
-        "stage1_awaiting_blueprint",
-        allowed_write_paths=[],
-        write_scope_enabled=True,
-    )
-
     state.update(
         {
             "active": True,
-            "stage": "stage1_awaiting_blueprint",
-            "task_status": _task_status_for_stage("stage1_awaiting_blueprint"),
             "model_name": model_name,
-            "rail_state": rail,
-            "steps": _default_steps("stage1_awaiting_blueprint"),
             "consultation": consultation,
             "blueprint": blueprint,
         }
     )
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
 
     cards = "\n\n".join(
@@ -1081,7 +1488,7 @@ def submit_blueprint_proposal(
     )
     return {
         "ok": True,
-        "stage": "stage1_awaiting_blueprint",
+        "workspace_facts": state["workspace_facts"],
         "model_name": model_name,
         "object_count": len(objects),
         "rule_count": len(rules),
@@ -1120,6 +1527,11 @@ def confirm_and_freeze_blueprint(
     ws = get_session_workspace(session_id)
     state = state_store.load_session_state(session_id) or _empty_state(session_id)
     bp = state.get("blueprint") or {}
+    if not isinstance(bp, dict) or not any(bp.get(k) for k in ("objects", "operations", "rules", "metrics")):
+        return {
+            "ok": False,
+            "error": "当前会话尚未提交有效的建模方案（蓝图为空）。请先调用 modeling_submit_blueprint 提交方案并等待用户确认。",
+        }
     if boundary_text is not None and boundary_text.strip():
         bp["boundary_text"] = boundary_text.strip()
     if segmentation_mode is not None and segmentation_mode.strip():
@@ -1139,35 +1551,24 @@ def confirm_and_freeze_blueprint(
     schema_profile = json.loads(schema_path.read_text(encoding="utf-8")) if schema_path.is_file() else {}
     frozen = freeze_symbol_table(ws, bp, schema_profile)
 
-    rail = transition_rail_stage(
-        ws,
-        "stage2_generate",
-        allowed_write_paths=["ontology/**", "instances/**", "compute/**"],
-        write_scope_enabled=True,
-    )
-
     state.update(
         {
             "active": True,
-            "stage": "stage2_generate",
-            "task_status": _task_status_for_stage("stage2_generate"),
             "blueprint": bp,
             "symbol_table": frozen,
-            "rail_state": rail,
-            "steps": _default_steps("stage2_generate"),
         }
     )
     if isinstance(state.get("consultation"), dict):
         state["consultation"]["status"] = "confirmed"
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
 
     return {
         "ok": True,
-        "stage": "stage2_generate",
         "symbol_table_path": ".modeling-state/symbol_table.json",
         "frozen_symbols": frozen.get("by_kind"),
         "allowed_tables": frozen.get("allowed_tables"),
-        "allowed_write_paths": rail.get("allowed_write_paths"),
+        "workspace_facts": state["workspace_facts"],
     }
 
 
@@ -1217,7 +1618,7 @@ def _record_diff_commit(
     stage_label = (
         "自动修复"
         if stage == "stage3_heal"
-        else ("单模块优化" if stage == "stage5_optimize" else stage)
+        else ("单文件小步修改" if stage == "stage5_optimize" else stage)
     )
     default_gates = [
         {"title": "保护范围锁", "detail": "未触碰已合格文件", "ok": True},
@@ -1242,7 +1643,7 @@ def _record_diff_commit(
     }
     dr["gates"] = commit_gates
     if stage == "stage5_optimize":
-        dr["lock_notice"] = f"单模块写锁 · 仅解锁 {Path(rel_path).name}"
+        dr["lock_notice"] = f"单文件写保护 · 仅允许修改 {Path(rel_path).name}"
     cid = f"c-{len(dr['commits']) + 1}"
     dr["commits"].append(
         {
@@ -1303,25 +1704,15 @@ def write_modeling_artifact(
     rel_path: str,
     content: str,
 ) -> dict[str, Any]:
-    """Write a workspace modeling artifact under Rail write-scope enforcement + instant single-file check."""
+    """Write a workspace modeling artifact under workspace boundary guard + instant single-file check."""
     ws = get_session_workspace(session_id)
-    rail_state = load_rail_state(ws)
-
-    clean_rel = Path(rel_path.strip()).as_posix().lstrip("./")
-    if not clean_rel or ".." in Path(clean_rel).parts or Path(clean_rel).is_absolute():
-        return {"ok": False, "error": f"非法工作区相对路径：{rel_path!r}"}
-
-    allowed, norm_rel = is_write_path_allowed(ws, clean_rel, rail_state)
+    allowed, norm_rel, reason = is_workspace_writable_path(ws, rel_path)
     if not allowed:
-        record_blocked_write(ws, "modeling_write_artifact", norm_rel)
+        record_blocked_write(ws, "modeling_write_artifact", norm_rel or str(rel_path), reason)
         return {
             "ok": False,
             "blocked": True,
-            "stage": rail_state.get("stage"),
-            "error": (
-                f"阶段写范围护栏拦截：当前阶段 `{rail_state.get('stage')}` "
-                f"仅允许写入 {rail_state.get('allowed_write_paths')}，禁止写入 `{norm_rel}`。"
-            ),
+            "error": f"工作区写保护拦截：{reason}",
         }
 
     dest = (ws / norm_rel).resolve()
@@ -1362,10 +1753,13 @@ def write_modeling_artifact(
         )
 
     state = state_store.load_session_state(session_id) or _empty_state(session_id)
-    if old_text and rail_state.get("stage") in ("stage3_heal", "stage5_optimize"):
-        _record_diff_commit(state, norm_rel, old_text, content, str(rail_state.get("stage")), ws=ws)
+    state["active"] = True
+    if old_text and old_text != content:
+        _record_diff_commit(state, norm_rel, old_text, content, "edit", ws=ws)
+    if isinstance(state.get("evaluation"), dict):
+        state["evaluation"]["needs_reverify"] = True
     state["model_view"] = build_model_view_from_workspace(ws, state)
-    state["rail_state"] = load_rail_state(ws)
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
 
     return {
@@ -1512,7 +1906,7 @@ def build_model_view_from_workspace(ws: Path, state: dict[str, Any]) -> dict[str
     flow_stages: list[dict[str, Any]] = []
     if isinstance(compute_plan, dict) and compute_plan.get("modules"):
         kind_map = {
-            "closed_loop_scc": ("loop", "回流联动"),
+            "closed_loop_scc": ("loop", "循环联动"),
             "constraint_sink_layer": ("sink", "约束核对"),
             "open_loop_dag_layer": ("sequential", "顺序计算"),
         }
@@ -1658,15 +2052,10 @@ def build_model_view_from_workspace(ws: Path, state: dict[str, Any]) -> dict[str
 
 
 def run_stage_verify(session_id: str) -> dict[str, Any]:
-    """Stage 3 Independent Read-Only Verification: locks write whitelist = [] and checks workspace."""
+    """Independent read-only verification of ontology, ABox, compute units & recall."""
     t0 = time.perf_counter()
     ws = get_session_workspace(session_id)
-    rail = transition_rail_stage(
-        ws,
-        "stage3_verify",
-        allowed_write_paths=[],
-        write_scope_enabled=True,
-    )
+    state = state_store.load_session_state(session_id) or _empty_state(session_id)
 
     report = check_workspace(ws)
     dag = build_dependency_dag(ws)
@@ -1690,6 +2079,8 @@ def run_stage_verify(session_id: str) -> dict[str, Any]:
             + [str(x.get("file")) for x in all_issues if x.get("severity") == "error" and x.get("file")]
         )
     )
+
+
 
     state = state_store.load_session_state(session_id) or _empty_state(session_id)
     mv = build_model_view_from_workspace(ws, state)
@@ -1739,7 +2130,7 @@ def run_stage_verify(session_id: str) -> dict[str, Any]:
             "ok": anchor_errors == 0,
         },
         {
-            "label": "资料要点保留率",
+            "label": "资料要点覆盖",
             "value": recall_value,
             "ok": float(reconcile.get("coverage_rate", 1.0)) >= 0.9,
         },
@@ -1790,13 +2181,14 @@ def run_stage_verify(session_id: str) -> dict[str, Any]:
                 "value": "0 项" if total_errors == 0 else f"{total_errors} 项",
                 "ok": total_errors == 0,
             },
-            {"label": "要点保留率", "value": f"{recall_pct:g}%", "ok": recall_pct >= 90},
+            {"label": "要点覆盖率", "value": f"{recall_pct:g}%", "ok": recall_pct >= 90},
             {
-                "label": "自动修复轮次",
-                "value": f"{rail.get('heal_round', 0)} / {rail.get('max_heal_rounds', 3)}",
+                "label": "检查耗时",
+                "value": f"{elapsed_s}s",
                 "ok": True,
             },
         ],
+        "needs_reverify": False,
         "reconcile": reconcile,
         "abox_verify": abox_verify if abox_verify.get("available") else None,
         "compute_verify": compute_verify if compute_verify.get("available") else None,
@@ -1805,24 +2197,22 @@ def run_stage_verify(session_id: str) -> dict[str, Any]:
         "failing_files": failing_files,
     }
 
+    finish_progress_if_running(ws, phase="verify_done", label="质量检查完成")
     state.update(
         {
             "active": True,
-            "stage": "stage3_verify",
-            "task_status": _task_status_for_stage("stage3_verify"),
-            "rail_state": rail,
             "progress": load_progress(ws),
             "run_summary": run_summary or None,
-            "steps": _default_steps("stage3_verify"),
             "model_view": mv,
             "evaluation": evaluation,
         }
     )
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
 
     return {
         "ok": overall_ok,
-        "stage": "stage3_verify",
+        "workspace_facts": state["workspace_facts"],
         "files_checked": report["files_checked"],
         "error_count": total_errors,
         "warning_count": total_warnings,
@@ -1838,42 +2228,6 @@ def run_stage_verify(session_id: str) -> dict[str, Any]:
         },
         "issues": enriched_issues[:40],
         "card_markdown": make_workswarm_card_markdown("build_complete", {"session_id": session_id}),
-    }
-
-
-def enter_self_heal(
-    session_id: str,
-    allowed_files: list[str] | None = None,
-) -> dict[str, Any]:
-    """Stage 3 Bounded Self-Heal: strictly scope writes to failing artifact files only."""
-    ws = get_session_workspace(session_id)
-    state = state_store.load_session_state(session_id) or _empty_state(session_id)
-    target_files = list(allowed_files or ((state.get("evaluation") or {}).get("failing_files") or []))
-    if not target_files:
-        return {"ok": False, "error": "当前没有需要自愈修复的报错文件。"}
-
-    rail = transition_rail_stage(
-        ws,
-        "stage3_heal",
-        allowed_write_paths=target_files,
-        write_scope_enabled=True,
-        increment_heal_round=True,
-    )
-    state.update(
-        {
-            "stage": "stage3_heal",
-            "task_status": _task_status_for_stage("stage3_heal"),
-            "rail_state": rail,
-            "steps": _default_steps("stage3_heal"),
-        }
-    )
-    state_store.save_session_state(session_id, state)
-    return {
-        "ok": True,
-        "stage": "stage3_heal",
-        "heal_round": rail.get("heal_round"),
-        "max_heal_rounds": rail.get("max_heal_rounds"),
-        "allowed_write_paths": rail.get("allowed_write_paths"),
     }
 
 
@@ -1923,34 +2277,24 @@ def submit_experience_cards(
             }
         )
 
-    rail = transition_rail_stage(
-        ws,
-        "stage5_optimize",
-        allowed_write_paths=["instances/experiences.jsonl"],
-        write_scope_enabled=True,
-    )
-
     state.update(
         {
             "active": True,
-            "stage": "stage5_optimize",
-            "task_status": _task_status_for_stage("stage5_optimize"),
-            "rail_state": rail,
-            "steps": _default_steps("stage5_optimize"),
             "experience_review": {
                 "approver": approver,
-                "intro": intro or "以下一线经验已通过通用防作弊与脱敏校验，请逐条审阅签批（仅写入实例层，不修改模型结构）：",
+                "intro": intro or "以下一线经验已通过通用防作弊与脱敏校验，请逐条审阅签批（仅补充业务实例，不修改模型结构）：",
                 "committed": False,
                 "commit_receipt": None,
                 "cards": validated_cards,
             },
         }
     )
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
 
     return {
         "ok": True,
-        "stage": "stage5_optimize",
+        "workspace_facts": state["workspace_facts"],
         "total_cards": len(validated_cards),
         "blocked_cards": sum(1 for c in validated_cards if c["blocked"]),
         "card_markdown": make_workswarm_card_markdown("experience_review", {"session_id": session_id}),
@@ -2018,54 +2362,78 @@ def commit_experience_decisions(
         "elapsed_ms": elapsed_ms,
     }
     state["model_view"] = build_model_view_from_workspace(ws, state)
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
     return state
 
 
-def publish_or_discard_model(session_id: str, action: str = "publish") -> dict[str, Any]:
-    """Publish verified workspace model snapshot to releases/ or discard current draft."""
+def publish_or_discard_model(
+    session_id: str,
+    action: str = "publish",
+    *,
+    version: str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Archive an immutable snapshot into releases/<version>/ or discard current draft."""
     ws = get_session_workspace(session_id)
     state = state_store.load_session_state(session_id) or _empty_state(session_id)
 
     if action == "discard":
+        bp = state.get("blueprint")
+        if isinstance(bp, dict):
+            bp["confirmed"] = False
+            bp.pop("confirmed_at", None)
+        state["evaluation"] = None
         state["published"] = {
             "action": "discard",
             "version": state.get("target_version") or "v0.1.0",
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "summary": "已放弃本次建模草稿。",
+            "summary": "已重置当前建模草稿状态。",
         }
-        state["stage"] = "stage1_map_reduce"
-        state["steps"] = _default_steps("stage1_map_reduce")
-        state["task_status"] = _task_status_for_stage("stage1_map_reduce")
+        state["active"] = True
+        _refresh_state_facts(ws, state)
         state_store.save_session_state(session_id, state)
         return state
 
-    version = str(state.get("target_version") or "v1.0.0")
-    rel_dir = state_store.get_session_dir(session_id) / "releases" / version
+    facts = compute_workspace_facts(ws, state)
+    total_content = facts["artifact_count"] + facts["instance_count"] + facts["compute_unit_count"]
+    if total_content <= 0:
+        raise ValueError("当前工作区尚无已生成的模型产物（对象、规则、实例或计算步骤），无法发布。")
+
+    ev = state.get("evaluation") or {}
+    if not force:
+        if ev and facts["error_count"] > 0:
+            raise ValueError(
+                f"最近一次质量检查尚有 {facts['error_count']} 处错误未解决，请先修复并重新校验（modeling_run_verify），或确认强制发布。"
+            )
+        if ev and ev.get("needs_reverify"):
+            raise ValueError("模型在最近一次质量检查后有改动，建议先重新执行质量检查（modeling_run_verify）后再发布。")
+
+    resolved_version = str(version or state.get("target_version") or "v1.0.0").strip() or "v1.0.0"
+    rel_dir = state_store.get_session_dir(session_id) / "releases" / resolved_version
     if rel_dir.exists():
-        shutil.rmtree(rel_dir, ignore_errors=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        rel_dir = state_store.get_session_dir(session_id) / "releases" / f"{resolved_version}-{stamp}"
     rel_dir.mkdir(parents=True, exist_ok=True)
     for sub in ("ontology", "instances", "compute", ".modeling-state"):
-        src = ws / sub
-        if src.is_dir():
-            shutil.copytree(src, rel_dir / sub, dirs_exist_ok=True)
+        src_sub = ws / sub
+        if src_sub.is_dir():
+            shutil.copytree(src_sub, rel_dir / sub, dirs_exist_ok=True)
 
-    rail = transition_rail_stage(ws, "published", allowed_write_paths=[], write_scope_enabled=True)
     state.update(
         {
-            "stage": "published",
-            "task_status": "completed",
-            "rail_state": rail,
-            "steps": _default_steps("published"),
+            "active": True,
+            "target_version": resolved_version,
             "published": {
                 "action": "publish",
-                "version": version,
+                "version": resolved_version,
                 "release_dir": str(rel_dir),
                 "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "summary": f"{state.get('model_name') or '业务模型'} {version} 已正式归档发布。",
+                "summary": f"{state.get('model_name') or '业务模型'} {resolved_version} 已归档发布（原件与发布快照不可篡改）。",
             },
         }
     )
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
     return state
 
@@ -2087,18 +2455,10 @@ def run_stage2_extract_abox(
 ) -> dict[str, Any]:
     """Stage 2 ABox concurrent extraction, 2-pass disambiguation & FTS5/RRF index build."""
     ws = get_session_workspace(session_id)
-    rail_state = load_rail_state(ws)
-    allowed, _ = is_write_path_allowed(ws, "instances/objects/items.jsonl", rail_state)
+    allowed, norm_rel, reason = is_workspace_writable_path(ws, "instances/objects/items.jsonl")
     if not allowed:
-        record_blocked_write(ws, "modeling_extract_abox_instances", "instances/**")
-        return {
-            "ok": False,
-            "blocked": True,
-            "error": (
-                f"阶段写范围护栏拦截：当前阶段 `{rail_state.get('stage')}` 不允许写入实例库 "
-                f"（需先确认蓝图进入 stage2_generate）。"
-            ),
-        }
+        record_blocked_write(ws, "modeling_extract_abox_instances", norm_rel, reason)
+        return {"ok": False, "blocked": True, "error": f"工作区写保护拦截：{reason}"}
 
     res = extract_and_build_abox_concurrent(
         ws,
@@ -2110,9 +2470,11 @@ def run_stage2_extract_abox(
         context_type_name=context_type_name,
     )
     state = state_store.load_session_state(session_id) or _empty_state(session_id)
+    state["active"] = True
     state["model_view"] = build_model_view_from_workspace(ws, state)
     state["progress"] = load_progress(ws)
     state["run_summary"] = _load_json_if_exists(ws / ".modeling-state" / "run_summary.json")
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
     return res
 
@@ -2190,18 +2552,10 @@ def run_stage2_generate_compute_unit(
 ) -> dict[str, Any]:
     """Stage 2 modular compute unit generation verified via runtime.py."""
     ws = get_session_workspace(session_id)
-    rail_state = load_rail_state(ws)
-    allowed, _ = is_write_path_allowed(ws, f"compute/{unit_name}/solve.py", rail_state)
+    allowed, norm_rel, reason = is_workspace_writable_path(ws, f"compute/{unit_name}/solve.py")
     if not allowed:
-        record_blocked_write(ws, "modeling_generate_compute_unit", f"compute/{unit_name}/**")
-        return {
-            "ok": False,
-            "blocked": True,
-            "error": (
-                f"阶段写范围护栏拦截：当前阶段 `{rail_state.get('stage')}` 不允许写入计算模块 "
-                f"（需先确认蓝图进入 stage2_generate）。"
-            ),
-        }
+        record_blocked_write(ws, "modeling_generate_compute_unit", norm_rel, reason)
+        return {"ok": False, "blocked": True, "error": f"工作区写保护拦截：{reason}"}
 
     res = generate_compute_unit_from_plan(
         ws,
@@ -2213,9 +2567,11 @@ def run_stage2_generate_compute_unit(
         max_repair_rounds=max_repair_rounds,
     )
     state = state_store.load_session_state(session_id) or _empty_state(session_id)
+    state["active"] = True
     state["model_view"] = build_model_view_from_workspace(ws, state)
     state["progress"] = load_progress(ws)
     state["run_summary"] = _load_json_if_exists(ws / ".modeling-state" / "run_summary.json")
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
     return res
 
@@ -2250,6 +2606,7 @@ def apply_stage5_surgical_diff(
     if not clean_rel:
         return {"ok": False, "decision": "ROLLBACK", "error": "rel_path 不能为空。"}
 
+
     effective_gate_fn = eval_gate_fn
     effective_smoke = smoke_params
     effective_forbidden = list(forbidden_eval_tokens or [])
@@ -2262,12 +2619,6 @@ def apply_stage5_surgical_diff(
             if auto_meta.get("forbidden_tokens"):
                 effective_forbidden = sorted(set(effective_forbidden) | set(auto_meta["forbidden_tokens"]))
 
-    transition_rail_stage(
-        ws,
-        "stage5_optimize",
-        allowed_write_paths=[clean_rel],
-        write_scope_enabled=True,
-    )
     res = apply_surgical_diff_with_gates(
         ws,
         clean_rel,
@@ -2290,17 +2641,17 @@ def apply_stage5_surgical_diff(
             gates=res.get("gates"),
             decision=str(res.get("decision") or "ROLLBACK"),
         )
-    rail_after = transition_rail_stage(ws, "stage5_optimize", allowed_write_paths=[], write_scope_enabled=True)
+    if str(res.get("decision") or "").upper() == "PROMOTE":
+        ev = state.get("evaluation")
+        if isinstance(ev, dict):
+            ev["needs_reverify"] = True
     state.update(
         {
             "active": True,
-            "stage": "stage5_optimize",
-            "task_status": _task_status_for_stage("stage5_optimize"),
-            "rail_state": rail_after,
-            "steps": _default_steps("stage5_optimize"),
             "model_view": build_model_view_from_workspace(ws, state),
         }
     )
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
 
     eg = res.get("eval_gate")
@@ -2433,28 +2784,25 @@ def run_stage5_flywheel(
     if not res.get("ok"):
         return res
 
-    rail_after = transition_rail_stage(ws, "stage5_optimize", allowed_write_paths=[], write_scope_enabled=True)
     ev = dict(
         state.get("evaluation")
-        or {"ok": True, "headline": "Stage 5 自动优化飞轮已完成", "metrics": [], "issues": [], "failing_files": []}
+        or {"ok": True, "headline": "自动优化飞轮已完成", "metrics": [], "issues": [], "failing_files": []}
     )
     ev["flywheel"] = {k: v for k, v in res.items() if k != "final_report"}
     ev["has_dev_suite"] = True
+    ev["needs_reverify"] = True
     if isinstance(res.get("final_report"), dict):
         ev["eval_suite"] = res["final_report"]
     state.update(
         {
             "active": True,
-            "stage": "stage5_optimize",
-            "task_status": _task_status_for_stage("stage5_optimize"),
-            "rail_state": rail_after,
-            "steps": _default_steps("stage5_optimize"),
             "evaluation": ev,
             "model_view": build_model_view_from_workspace(ws, state),
             "progress": load_progress(ws),
             "run_summary": _load_json_if_exists(ws / ".modeling-state" / "run_summary.json"),
         }
     )
+    _refresh_state_facts(ws, state)
     state_store.save_session_state(session_id, state)
 
     return {k: v for k, v in res.items() if k != "final_report"}
@@ -2557,6 +2905,7 @@ def run_grade_eval_answers(
         state["evaluation"] = ev
         state["progress"] = load_progress(ws)
         state["run_summary"] = _load_json_if_exists(ws / ".modeling-state" / "run_summary.json")
+        _refresh_state_facts(ws, state)
         state_store.save_session_state(session_id, state)
     return report
 

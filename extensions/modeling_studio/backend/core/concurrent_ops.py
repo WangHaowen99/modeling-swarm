@@ -27,10 +27,11 @@ from jiuwenswarm.extensions.modeling_studio.backend.core.corpus_classifier impor
 )
 from jiuwenswarm.extensions.modeling_studio.backend.core.metamodel import (
     check_single_artifact,
+    resolve_table_data_source,
+    sanitize_artifact_name,
 )
-from jiuwenswarm.extensions.modeling_studio.backend.core.rail_state import (
-    is_write_path_allowed,
-    load_rail_state,
+from jiuwenswarm.extensions.modeling_studio.backend.core.workspace_guard import (
+    is_workspace_writable_path,
     record_blocked_write,
 )
 from jiuwenswarm.extensions.modeling_studio.backend.core.session_llm import (
@@ -50,12 +51,15 @@ _ROLE_ADJUDICATION_SYSTEM = """你是通用资料分层路由器（不依赖任�
 你将看到当前上传资料目录中每份文档的客观结构信号（跨文件目录相似度、文件内重复小节数、数据表字段命中数、实体覆盖度、公式密度与首段预览）。
 
 请将每份文档归入以下 4 个通用类别之一：
-1. `global_backbone`（核心全文资料）：跨多个主体、包含全局流程、公式、数据口径、核心业务规则或约束条件的文档 → 后续 100% 全文精读；
-2. `entity_dossier_cluster`（同构单点档案）：多份结构高度相似、每份聚焦单个对象/装置/主体的长篇规程或说明书 → 后续并发提炼为紧凑《要点参数卡》并保留原文行号；
-3. `inline_catalog`（批量清单手册）：单份长文档内包含大量同类产品/条目清单 → 后续全量抽取并入库；
+1. `global_backbone`（核心全文资料）：包含核心业务规则、准入条件、流程、公式、数据口径，或篇幅较短（<16KB）值得 100% 全文精读的业务说明/产品手册；
+2. `entity_dossier_cluster`（同构超长单点档案）：仅限多份结构高度相似且每份篇幅很长（>=16KB）、且仅聚焦单一对象/装置/主体的长篇规程 → 后续压缩为单主体《要点参数卡》；
+3. `inline_catalog`（批量清单手册）：单份文档内包含 2 个及以上并列的一级/二级产品/方案/条目（如 `top_level_heading_count >= 3` 或含重复小节模板）→ 后续全量抽取业务实例入库且参与正文抽取；
 4. `noise_or_reference`（辅助目录/低信息页）：仅含纯目录索引、封面或无关行政附页。
 
-【保守原则】：拿不准是否包含全局业务规则的文件，一律归为 `global_backbone`（宁可全文保留，绝不误压缩丢规则）。
+【严格保守原则】：
+- 凡单文件内包含多个并列产品/主体标题的文档，绝不可归为单主体 `entity_dossier_cluster`（必须归为 `inline_catalog` 或 `global_backbone`）；
+- 篇幅较短（<16KB）的文档直接归 `global_backbone` 完整精读，不要为省极少量 Token 压缩丢规则；
+- 拿不准时一律归 `global_backbone`。
 
 请仅输出严格 JSON：
 {
@@ -149,6 +153,40 @@ def update_progress(
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(p)
     return payload
+
+
+def finish_progress_if_running(workspace: Path, *, phase: str, label: str) -> dict[str, Any] | None:
+    """Mark a persisted progress record as finished if it is still flagged running.
+
+    Guards against a heal/generate run that was interrupted mid-way leaving the UI
+    in a perpetual "running" state (which would keep the frontend polling).
+    """
+    data = load_progress(workspace)
+    if not data or not data.get("running"):
+        return data
+    return update_progress(
+        workspace,
+        phase=phase,
+        label=label,
+        done=int(data.get("done") or 0),
+        total=int(data.get("total") or 0),
+        detail=str(data.get("detail") or ""),
+        running=False,
+        elapsed_s=float(data.get("elapsed_s") or 0.0),
+        concurrency=int(data.get("concurrency") or 1),
+        by_kind=data.get("by_kind") or {},
+    )
+
+
+
+def _safe_line_int(val: Any, default: int = 1) -> int:
+    """Safely parse LLM line numbers such as 12, '12', 'L12', or 'L12-L20'."""
+    if isinstance(val, int) and not isinstance(val, bool):
+        return max(1, val)
+    if val is None:
+        return max(1, int(default))
+    m = re.search(r"\d+", str(val))
+    return max(1, int(m.group(0))) if m else max(1, int(default))
 
 
 def _strip_code_fence(text: str) -> str:
@@ -286,6 +324,9 @@ def route_corpus_stage05(
             "stage0_role": d["stage0_role"],
             "signals": d.get("signals") or {},
             "formula_ratio": d.get("formula_line_ratio", 0.0),
+            "top_level_heading_count": d.get("top_level_heading_count", 0),
+            "top_level_headings": (d.get("top_level_headings") or [])[:15],
+            "repeated_subheading_instances": d.get("repeated_subheading_instances", 0),
             "headings_top6": [h["title"] for h in (d.get("headings_sample") or [])[:6]],
             "preview": str(d.get("preview") or "")[:240],
         }
@@ -386,10 +427,10 @@ def route_corpus_stage05(
         update_progress(
             ws,
             phase="stage05_cards",
-            label="正在并发提炼单点档案要点卡",
+            label="正在提炼资料摘要",
             done=0,
             total=len(dossier_docs),
-            detail=f"共 {len(dossier_docs)} 份同构档案，{workers} 路并发提炼中",
+            detail=f"共 {len(dossier_docs)} 份同类单份资料，{workers} 路并行提炼中",
             running=True,
             started_at=t0,
             concurrency=workers,
@@ -404,7 +445,7 @@ def route_corpus_stage05(
                     update_progress(
                         ws,
                         phase="stage05_cards",
-                        label="正在并发提炼单点档案要点卡",
+                        label="正在提炼资料摘要",
                         done=done_cards,
                         total=len(dossier_docs),
                         detail=f"已提炼 {done_cards}/{len(dossier_docs)} 份 · 最新：{card.get('entity_name') or card.get('source_doc')}",
@@ -550,10 +591,10 @@ def map_extract_chunks_concurrent(
     update_progress(
         ws,
         phase="stage1_map",
-        label="正在并发通读资料并摘录要点",
+        label="正在并行研读资料并摘录要点",
         done=0,
         total=len(target_chunks),
-        detail=f"共 {len(target_chunks)} 个文本块，{workers} 路并发精读中",
+        detail=f"共 {len(target_chunks)} 个段落，{workers} 路并行研读中",
         running=True,
         started_at=t0,
         concurrency=workers,
@@ -570,7 +611,8 @@ def map_extract_chunks_concurrent(
             "1. 忠实保留原文中所有具体对象、产品/子产品、装置/环节、配套工具、接口/通道、落地步骤、"
             "准入条件、数值/比例/额度/公式/限值机制与适用场景，严禁笼统概括丢弃具体名词。\n"
             "2. 若整块内容仅为纯目录页/页码索引表（无正文说明），设 scope='excluded' 且 items=[]；否则设 scope='in_scope'。\n"
-            "3. 所有 start_line / end_line 必须严格取自输入文本中真实的 `L数字:` 行号前缀；表述紧凑精炼。"
+            "3. 所有 start_line / end_line 必须严格取自输入文本中真实的 `L数字:` 行号前缀；表述紧凑精炼。\n"
+            "4. 若当前块为数据表结构/样例行（schema），仅抽取业务实体类型、数据表与字段口径，严禁把样例数据行中的具体测试公司名或单条记录值当成本体对象抽取。"
         )
         user = (
             f"【建模目标】\n{brief}\n\n"
@@ -652,7 +694,7 @@ def map_extract_chunks_concurrent(
                 update_progress(
                     ws,
                     phase="stage1_map",
-                    label="正在并发通读资料并摘录要点",
+                    label="正在并行研读资料并摘录要点",
                     done=done_count,
                     total=len(target_chunks),
                     detail=f"已通读 {done_count}/{len(target_chunks)} 块 · {rec.get('domain_group') or rec.get('section_path')}",
@@ -953,8 +995,8 @@ def _generate_concept_object(
                         {
                             "name": nm,
                             "file": ch["file"],
-                            "start_line": int(it.get("start_line") or ch.get("chunk_start_line") or 1),
-                            "end_line": int(it.get("end_line") or ch.get("chunk_end_line") or 1),
+                            "start_line": _safe_line_int(it.get("start_line"), _safe_line_int(ch.get("chunk_start_line"), 1)),
+                            "end_line": _safe_line_int(it.get("end_line"), _safe_line_int(ch.get("chunk_end_line"), 1)),
                             "scenarios": list(it.get("applicable_scenarios") or [])[:3],
                             "details": list(it.get("mechanisms_and_details") or [])[:3],
                             "sub_items": list(it.get("sub_items_and_combos") or [])[:4],
@@ -1050,6 +1092,111 @@ def _generate_concept_object(
     return md
 
 
+def _extract_chunk_anchor(ch: dict[str, Any], doc_line_counts: dict[str, int] | None = None) -> str:
+    """Build a valid `file#Lstart-Lend` anchor from a Stage 1 chunk entry."""
+    file_rel = str(ch.get("file") or "").strip()
+    if not file_rel:
+        return ""
+    s_line = _safe_line_int(ch.get("start_line"), 0)
+    e_line = _safe_line_int(ch.get("end_line"), 0)
+    if s_line <= 0 or e_line <= 0:
+        cid = str(ch.get("chunk_id") or "")
+        m = re.search(r"::L(\d+)-L(\d+)$", cid)
+        if m:
+            s_line, e_line = int(m.group(1)), int(m.group(2))
+    if s_line <= 0 or e_line <= 0:
+        for coll_key in ("rules", "items", "metrics"):
+            rows = ch.get(coll_key) or []
+            if rows and isinstance(rows[0], dict):
+                s_line = _safe_line_int(rows[0].get("start_line"), 1)
+                e_line = _safe_line_int(rows[0].get("end_line"), s_line)
+                break
+    s_line = max(1, s_line or 1)
+    max_l = (doc_line_counts or {}).get(file_rel)
+    e_line = max(s_line, e_line or s_line)
+    if max_l:
+        s_line = min(s_line, max_l)
+        e_line = min(max(s_line, e_line), max_l)
+    return f"{file_rel}#L{s_line}-L{e_line}"
+
+
+def _tokenize_for_match(text: str) -> set[str]:
+    """Extract ASCII words + CJK character bigrams for deterministic semantic matching."""
+    raw = str(text or "").lower()
+    tokens: set[str] = set()
+    for w in re.findall(r"[a-z0-9_]{2,}", raw):
+        tokens.add(w)
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", raw):
+        tokens.add(seg)
+        for i in range(len(seg) - 1):
+            tokens.add(seg[i : i + 2])
+    return tokens
+
+
+def _chunk_text_blob(ch: dict[str, Any]) -> str:
+    parts = [
+        str(ch.get("file") or ""),
+        str(ch.get("domain_group") or ""),
+        str(ch.get("section_path") or ""),
+    ]
+    for it in (ch.get("items") or [])[:20]:
+        if isinstance(it, dict):
+            parts.append(str(it.get("name") or ""))
+            parts.extend(str(a) for a in (it.get("aliases") or [])[:4])
+            parts.extend(str(s) for s in (it.get("applicable_scenarios") or [])[:3])
+            parts.extend(str(d) for d in (it.get("mechanisms_and_details") or [])[:3])
+    for r in (ch.get("rules") or [])[:20]:
+        if isinstance(r, dict):
+            parts.append(str(r.get("title") or ""))
+            parts.append(str(r.get("condition_and_constraint") or ""))
+            parts.extend(str(x) for x in (r.get("related_items") or [])[:4])
+    for m in (ch.get("metrics") or [])[:15]:
+        if isinstance(m, dict):
+            parts.append(str(m.get("name") or ""))
+            parts.append(str(m.get("definition_or_formula") or ""))
+    return " ".join(p for p in parts if p)
+
+
+def _rank_relevant_chunks(
+    spec: dict[str, Any],
+    chunks: list[dict[str, Any]],
+    *,
+    top_k: int = 5,
+    prefer_business: bool = False,
+) -> list[dict[str, Any]]:
+    """Rank Stage 1 chunks by deterministic overlap with a blueprint artifact spec."""
+    if not chunks:
+        return []
+    query_parts = [
+        str(spec.get("name") or ""),
+        str(spec.get("description") or ""),
+        str(spec.get("data_source") or ""),
+    ]
+    for k in ("tables", "source_tables", "related_objects", "keywords"):
+        val = spec.get(k)
+        if isinstance(val, list):
+            query_parts.extend(str(x) for x in val)
+    q_tokens = _tokenize_for_match(" ".join(query_parts))
+    has_business = any("/business/" in str(c.get("file") or "") for c in chunks)
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    for idx, ch in enumerate(chunks):
+        c_tokens = _tokenize_for_match(_chunk_text_blob(ch))
+        overlap = len(q_tokens & c_tokens)
+        score = float(overlap)
+        f_rel = str(ch.get("file") or "")
+        if prefer_business and has_business:
+            if "/business/" in f_rel:
+                score += 2.5
+            elif "/schema/" in f_rel:
+                score -= 2.0
+        # Slight boost when the chunk actually extracted rules or metrics
+        if ch.get("rules"):
+            score += 0.3
+        scored.append((score, -idx, ch))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [c for _, _, c in scored[:top_k]]
+
+
 def _generate_operation(
     llm: SessionLLMClient,
     spec: dict[str, Any],
@@ -1057,7 +1204,9 @@ def _generate_operation(
     sym_roster: dict[str, list[str]],
     schema_profile: dict[str, Any],
 ) -> str:
-    ev = [chunk_by_id[cid] for cid in (spec.get("assigned_chunk_ids") or []) if cid in chunk_by_id][:4]
+    ev = [chunk_by_id[cid] for cid in (spec.get("assigned_chunk_ids") or []) if cid in chunk_by_id][:5]
+    if not ev:
+        ev = _rank_relevant_chunks(spec, list(chunk_by_id.values()), top_k=5, prefer_business=True)
     system = (
         "你是业务操作建模专家。严格按一级标题输出 Markdown："
         "`# 业务描述`、`# 与object的关联`、`# 输入`、`# 输出`、`# 逻辑描述`。\n"
@@ -1094,27 +1243,53 @@ def _generate_rule(
     sym_roster: dict[str, list[str]],
     default_anchor: str,
 ) -> str:
-    ev = [chunk_by_id[cid] for cid in (spec.get("assigned_chunk_ids") or []) if cid in chunk_by_id][:5]
+    ev = [chunk_by_id[cid] for cid in (spec.get("assigned_chunk_ids") or []) if cid in chunk_by_id][:6]
     if not ev:
-        ev = list(chunk_by_id.values())[:3]
+        ev = _rank_relevant_chunks(spec, list(chunk_by_id.values()), top_k=6, prefer_business=True)
+    matched_anchors = [_extract_chunk_anchor(c) for c in ev if _extract_chunk_anchor(c)]
+    best_anchor = matched_anchors[0] if matched_anchors else default_anchor
     system = (
         "你是业务规则建模专家。严格按一级标题输出 Markdown："
         "`# 规则描述`、`# 规则类型`、`# 适用对象`、`# 约束表达`、`# 原始资料来源`。\n"
-        "所有 `[[...]]` 必须严格来自冻结符号表，`# 原始资料来源` 必须写明精确 `resource/text/...#Lstart-Lend`，无 `{待填写}`。"
+        "要求：`# 规则描述` 用 1-2 句业务语言说明规则含义；`# 规则类型` 只能写「硬约束」「软约束」或「提示」之一（不得写引用或别名）；"
+        "`# 适用对象` 列出规则约束的业务对象（用 [[对象名]] 引用冻结符号表中的对象）；"
+        "`# 约束表达` 必须完整保留【相关证据】中所有精确数值阈值、比例上限、信用等级门槛、期限限制、适用/例外条件或公式，严禁用空泛概括替代具体数值；"
+        "所有 `[[...]]` 必须严格来自冻结符号表；`# 原始资料来源` 必须列出【相关证据】中真实对应的精确 `resource/text/...#Lstart-Lend`（可多行列出多个真实来源），禁止张冠李戴引用无关数据表文件，无 `{待填写}`。"
     )
     user = (
         f"【业务规则】{spec['name']}\n"
         f"【说明】{spec.get('description', '')}\n"
-        f"【默认可用出处】{default_anchor}\n"
+        f"【推荐出处锚点】{', '.join(matched_anchors[:5]) or best_anchor}\n"
         f"【冻结符号表】{json.dumps(sym_roster, ensure_ascii=False)}\n"
-        f"【相关证据】{json.dumps(ev, ensure_ascii=False)[:12000]}"
+        f"【相关证据】{json.dumps(ev, ensure_ascii=False)[:18000]}"
     )
     md = _strip_code_fence(
-        llm.chat(stage="stage2_rule", system=system, user=user, temperature=0.05, max_tokens=2048)
+        llm.chat(stage="stage2_rule", system=system, user=user, temperature=0.05, max_tokens=2560)
     )
-    if "# 原始资料来源" not in md and default_anchor:
-        md += f"\n\n# 原始资料来源\n{default_anchor}"
+    if "# 原始资料来源" not in md and best_anchor:
+        md += f"\n\n# 原始资料来源\n{best_anchor}"
+    md = _fix_rule_type_section(md)
     return md
+
+
+def _fix_rule_type_section(md: str) -> str:
+    """Normalize `# 规则类型` to one of 硬约束/软约束/提示 (LLMs sometimes paste a wikilink there)."""
+    m = re.search(r"^#\s*规则类型\s*\n(.*?)(?=^#\s|\Z)", md, re.M | re.S)
+    if not m:
+        return md
+    section = m.group(1).strip()
+    if section in ("硬约束", "软约束", "提示"):
+        return md
+    value = "硬约束"
+    if not any(ch in section for ch in ("[[", "]]")) and section:
+        value = section.splitlines()[0].strip()[:12] or "硬约束"
+        if any(word in value for word in ("建议", "参考", "提示", "软")):
+            value = "软约束" if "软" in value else "提示"
+        elif "硬" in value:
+            value = "硬约束"
+        else:
+            value = "硬约束"
+    return md[: m.start(1)] + value + "\n\n" + md[m.end(1):]
 
 
 def _generate_metric(
@@ -1124,20 +1299,36 @@ def _generate_metric(
     sym_roster: dict[str, list[str]],
     schema_profile: dict[str, Any],
 ) -> str:
-    metrics_raw = [m for ch in chunk_by_id.values() for m in (ch.get("metrics") or [])][:25]
+    ev = [chunk_by_id[cid] for cid in (spec.get("assigned_chunk_ids") or []) if cid in chunk_by_id][:5]
+    if not ev:
+        ev = _rank_relevant_chunks(spec, list(chunk_by_id.values()), top_k=5, prefer_business=False)
+    q_tokens = _tokenize_for_match(f"{spec.get('name', '')} {spec.get('description', '')}")
+    all_metrics = [
+        {"file": ch.get("file"), **m}
+        for ch in chunk_by_id.values()
+        for m in (ch.get("metrics") or [])
+        if isinstance(m, dict)
+    ]
+    all_metrics.sort(
+        key=lambda m: len(q_tokens & _tokenize_for_match(f"{m.get('name', '')} {m.get('definition_or_formula', '')}")),
+        reverse=True,
+    )
     system = (
         "你是评估指标建模专家。严格按一级标题输出 Markdown："
         "`# 指标描述`、`# 计算公式`、`# 数据来源`、`# 维度与粒度`、`# 单位`、`# 更新频率`。\n"
-        "所有 `[[...]]` 必须严格来自冻结符号表，数据字段来自真实表字段，无 `{待填写}`，直接输出 Markdown。"
+        "所有 `[[...]]` 必须严格来自冻结符号表，数据字段必须来自真实表字段（若原文为业务参数请注明来源与取值规则），保留精确公式与阈值，无 `{待填写}`，直接输出 Markdown。"
     )
     user = (
         f"【评估指标】{spec['name']}（单位：{spec.get('unit', '无')}）\n"
         f"【说明】{spec.get('description', '')}\n"
         f"【冻结符号表】{json.dumps(sym_roster, ensure_ascii=False)}\n"
         f"【可用真实表名】{sorted((schema_profile.get('tables') or {}).keys())}\n"
-        f"【原文指标参考】{json.dumps(metrics_raw[:12], ensure_ascii=False)}"
+        f"【原文指标参考】{json.dumps(all_metrics[:12], ensure_ascii=False)}\n"
+        f"【相关业务与表结构证据】{json.dumps(ev, ensure_ascii=False)[:10000]}"
     )
-    return llm.chat(stage="stage2_metric", system=system, user=user, temperature=0.05, max_tokens=2048)
+    return _strip_code_fence(
+        llm.chat(stage="stage2_metric", system=system, user=user, temperature=0.05, max_tokens=2048)
+    )
 
 
 def _repair_single_file(
@@ -1182,22 +1373,14 @@ def batch_generate_artifacts_concurrent(
     """Concurrently generate all Stage 2 artifacts under Rail write-scope enforcement."""
     t0 = time.perf_counter()
     ws = Path(workspace).resolve()
-    rail_state = load_rail_state(ws)
-
-    if rail_state.get("stage") != "stage2_generate":
-        return {
-            "ok": False,
-            "blocked": True,
-            "stage": rail_state.get("stage"),
-            "error": f"当前阶段为 `{rail_state.get('stage')}`，请先完成方案确认冻结命名表后再批量生成。",
-        }
 
     manifest_path = ws / "resource" / "corpus_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
     doc_line_counts = {str(d["file"]): int(d.get("line_count") or 1) for d in manifest.get("documents") or []}
     default_anchor = ""
     if manifest.get("documents"):
-        d0 = manifest["documents"][0]
+        biz_docs = [d for d in manifest["documents"] if "/business/" in str(d.get("file") or "")]
+        d0 = biz_docs[0] if biz_docs else manifest["documents"][0]
         default_anchor = f"{d0['file']}#L1-L{min(int(d0.get('line_count') or 1), 20)}"
 
     stage1_path = ws / ".modeling-state" / "stage1_map.json"
@@ -1223,39 +1406,61 @@ def batch_generate_artifacts_concurrent(
     }
 
     tables_dict = schema_profile.get("tables") or {}
-    norm_objects = [
-        ({"name": o} if isinstance(o, str) else dict(o))
-        for o in (blueprint.get("objects") or [])
-        if (isinstance(o, str) and o.strip()) or (isinstance(o, dict) and str(o.get("name") or "").strip())
-    ]
-    norm_ops = [
-        ({"name": x} if isinstance(x, str) else dict(x))
-        for x in (blueprint.get("operations") or [])
-        if (isinstance(x, str) and x.strip()) or (isinstance(x, dict) and str(x.get("name") or "").strip())
-    ]
-    norm_rules = [
-        ({"name": x} if isinstance(x, str) else dict(x))
-        for x in (blueprint.get("rules") or [])
-        if (isinstance(x, str) and x.strip()) or (isinstance(x, dict) and str(x.get("name") or "").strip())
-    ]
-    norm_metrics = [
-        ({"name": x} if isinstance(x, str) else dict(x))
-        for x in (blueprint.get("metrics") or [])
-        if (isinstance(x, str) and x.strip()) or (isinstance(x, dict) and str(x.get("name") or "").strip())
-    ]
+    norm_objects = []
+    for o in blueprint.get("objects") or []:
+        item = {"name": o} if isinstance(o, str) else (dict(o) if isinstance(o, dict) else None)
+        if not item:
+            continue
+        item["name"] = sanitize_artifact_name(str(item.get("name") or ""))
+        if not item["name"]:
+            continue
+        # Older blueprints often omit data_source; match the object name against real tables so
+        # physical-table objects always go through the deterministic 7-column renderer.
+        resolved_table = resolve_table_data_source(item, tables_dict)
+        if resolved_table:
+            item["data_source"] = resolved_table
+        norm_objects.append(item)
+    for key in ("operations", "rules", "metrics"):
+        cleaned = []
+        for x in blueprint.get(key) or []:
+            item = {"name": x} if isinstance(x, str) else (dict(x) if isinstance(x, dict) else None)
+            if not item:
+                continue
+            item["name"] = sanitize_artifact_name(str(item.get("name") or ""))
+            if item["name"]:
+                cleaned.append(item)
+        if key == "operations":
+            norm_ops = cleaned
+        elif key == "rules":
+            norm_rules = cleaned
+        else:
+            norm_metrics = cleaned
 
-    # Ensure 0 orphaned in_scope chunks by assigning unassigned chunks to concept objects
+
+    # Ensure 0 orphaned business in_scope chunks by assigning unassigned chunks to best-matching concept objects
     pure_objs = [o for o in norm_objects if o.get("data_source") not in tables_dict]
+    has_physical_objs = any(o.get("data_source") in tables_dict for o in norm_objects)
     assigned_all: set[str] = set()
     for o in pure_objs:
         assigned_all.update(o.get("assigned_chunk_ids") or [])
     orphan_chunks = [c["chunk_id"] for c in in_scope_chunks if c["chunk_id"] not in assigned_all]
     if orphan_chunks and pure_objs:
+        obj_tokens = [
+            (o, _tokenize_for_match(f"{o.get('name', '')} {o.get('description', '')}"))
+            for o in pure_objs
+        ]
         for i, cid in enumerate(orphan_chunks):
             ch = chunk_by_id.get(cid) or {}
-            grp = str(ch.get("domain_group") or "")
-            best = next((o for o in pure_objs if grp and (grp in o["name"] or o["name"] in grp)), None)
-            target = best or pure_objs[i % len(pure_objs)]
+            # Schema chunks are already represented by physical-table objects; don't pollute unrelated business concepts
+            if has_physical_objs and "/schema/" in str(ch.get("file") or ""):
+                continue
+            c_tokens = _tokenize_for_match(_chunk_text_blob(ch))
+            scored = sorted(
+                ((len(c_tokens & o_tok), -idx, o) for idx, (o, o_tok) in enumerate(obj_tokens)),
+                key=lambda x: (x[0], x[1]),
+                reverse=True,
+            )
+            target = scored[0][2] if scored and scored[0][0] > 0 else pure_objs[i % len(pure_objs)]
             target.setdefault("assigned_chunk_ids", []).append(cid)
 
     table_to_obj = {
@@ -1288,10 +1493,10 @@ def batch_generate_artifacts_concurrent(
     update_progress(
         ws,
         phase="stage2_generate",
-        label="正在并发生成模型文件",
+        label="正在生成知识内容",
         done=0,
         total=len(tasks),
-        detail=f"共 {len(tasks)} 份模型文件，{workers} 路并发构建中",
+        detail=f"共 {len(tasks)} 份知识文件，{workers} 路并行生成中",
         running=True,
         started_at=t0,
         concurrency=workers,
@@ -1300,9 +1505,9 @@ def batch_generate_artifacts_concurrent(
 
     def _worker(kind: str, spec: dict[str, Any]) -> tuple[str, str, bool, bool]:
         rel = f"ontology/{kind}/{spec['name']}.md"
-        allowed, norm_rel = is_write_path_allowed(ws, rel, rail_state)
+        allowed, norm_rel, reason = is_workspace_writable_path(ws, rel)
         if not allowed:
-            record_blocked_write(ws, "modeling_batch_generate_artifacts", norm_rel)
+            record_blocked_write(ws, "modeling_batch_generate_artifacts", norm_rel, reason)
             return kind, norm_rel, False, True
 
         if kind == "object" and spec.get("data_source") in tables_dict:
@@ -1356,7 +1561,7 @@ def batch_generate_artifacts_concurrent(
                 update_progress(
                     ws,
                     phase="stage2_generate",
-                    label="正在并发生成模型文件",
+                    label="正在生成知识内容",
                     done=done_n,
                     total=len(tasks),
                     detail=f"已生成 {len(generated_files)}/{len(tasks)} 份 · 最新：{Path(norm_rel).stem}",
@@ -1376,7 +1581,7 @@ def batch_generate_artifacts_concurrent(
     update_progress(
         ws,
         phase="stage2_done",
-        label="模型批量生成完成",
+        label="知识生成完成",
         done=len(generated_files),
         total=len(tasks),
         detail=f"共生成 {len(generated_files)} 份文件（即时修正 {instant_repaired} 份）",
@@ -1462,14 +1667,6 @@ def batch_heal_artifacts_concurrent(
     """Concurrently repair whitelisted failing files during Stage 3 Bounded Self-Heal."""
     t0 = time.perf_counter()
     ws = Path(workspace).resolve()
-    rail_state = load_rail_state(ws)
-    if rail_state.get("stage") != "stage3_heal":
-        return {
-            "ok": False,
-            "blocked": True,
-            "stage": rail_state.get("stage"),
-            "error": "请先调用 modeling_enter_self_heal 进入受控修复阶段，仅对问题文件解锁写入权限。",
-        }
 
     manifest_path = ws / "resource" / "corpus_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
@@ -1499,7 +1696,7 @@ def batch_heal_artifacts_concurrent(
     update_progress(
         ws,
         phase="stage3_heal",
-        label="正在并发修复问题文件",
+        label="正在并行修复问题文件",
         done=0,
         total=len(unique_targets),
         detail=f"保护范围已锁定 {len(unique_targets)} 份问题文件，其余文件只读保护",
@@ -1509,9 +1706,9 @@ def batch_heal_artifacts_concurrent(
     )
 
     def _heal_one(rel: str) -> tuple[str, str, str, bool]:
-        allowed, norm_rel = is_write_path_allowed(ws, rel, rail_state)
+        allowed, norm_rel, reason = is_workspace_writable_path(ws, rel)
         if not allowed:
-            record_blocked_write(ws, "modeling_batch_heal_artifacts", norm_rel)
+            record_blocked_write(ws, "modeling_batch_heal_artifacts", norm_rel, reason)
             return norm_rel, "", "", True
         dest = (ws / norm_rel).resolve()
         if not dest.is_file():
@@ -1544,7 +1741,7 @@ def batch_heal_artifacts_concurrent(
                 update_progress(
                     ws,
                     phase="stage3_heal",
-                    label="正在并发修复问题文件",
+                    label="正在并行修复问题文件",
                     done=done_count,
                     total=len(unique_targets),
                     detail=f"已修复 {done_count}/{len(unique_targets)} 份 · {Path(norm_rel).name}",
@@ -1558,7 +1755,7 @@ def batch_heal_artifacts_concurrent(
     update_progress(
         ws,
         phase="stage3_heal_done",
-        label="自动修复完成，待复验",
+        label="自动修复完成，待复查",
         done=len(unique_targets),
         total=len(unique_targets),
         detail=f"本次修改 {len(healed_diffs)} 份文件，未触碰任何已通过文件",

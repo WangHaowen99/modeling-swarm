@@ -1,0 +1,34 @@
+{
+  "package_type": "agent_template",
+  "name": "spec_reader",
+  "display_name": {
+    "zh": "资料研读员",
+    "en": "Specification Reader"
+  },
+  "description": "负责精读业务文档、制度规范与产品手册，核对原文行号出处，厘清隐含业务规则、口径与歧义。",
+  "display_description": {
+    "zh": "负责精读业务文档、制度规范与产品手册，核对原文行号出处，厘清隐含业务规则、口径与歧义。",
+    "en": "负责精读业务文档、制度规范与产品手册，核对原文行号出处，厘清隐含业务规则、口径与歧义。"
+  },
+  "persona": {
+    "dir": "./persona"
+  },
+  "mcps": [
+    {
+      "connector": "modeling-evidence"
+    },
+    {
+      "connector": "modeling-consume"
+    }
+  ],
+  "skills": [],
+  "tags": [
+    {
+      "zh": "建模工作室",
+      "en": "modeling-studio"
+    }
+  ],
+  "metadata": {
+    "domain": "modeling-studio"
+  }
+}

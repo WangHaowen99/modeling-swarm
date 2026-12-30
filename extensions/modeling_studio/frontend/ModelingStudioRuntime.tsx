@@ -1,10 +1,11 @@
-import { useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { BarChart3, FileDiff, Network } from 'lucide-react';
 
 import type {
   ApplicationPluginPanelItem,
   ApplicationPluginTaskRuntimeProps,
 } from '../../../channels/web/frontend/src/applicationPlugins/types';
+import { webRequest } from '../../../channels/web/frontend/src/services/webClient';
 import { useChatStore } from '../../../channels/web/frontend/src/stores/chatStore';
 import { useSessionStore } from '../../../channels/web/frontend/src/stores/sessionStore';
 import { useTeamSelectorStore } from '../../../channels/web/frontend/src/stores/teamSelectorStore';
@@ -15,6 +16,7 @@ import {
 } from '../../../channels/web/frontend/src/applicationPlugins/taskPanelRegistry';
 import {
   MODELING_PLUGIN_ID,
+  MODELING_STUDIO_TAGS,
   MODELING_TAB_DIFF,
   MODELING_TAB_EVAL,
   MODELING_TAB_VIEW,
@@ -24,79 +26,147 @@ import {
 import {
   DiffReviewTab,
   EvalViewTab,
+  ExpertModelsModal,
   ModelViewTab,
   SourceCitationModal,
 } from './RightPanelViews';
 
-export function isSessionBoundToModelingTeam(sessionId: string | null | undefined): boolean {
-  if (!sessionId) return false;
+// Cache whether a custom AgentGroup carries the `modeling-studio` tag (fetched lazily once per group ID).
+const modelingGroupTagCache = new Map<string, boolean>([[MODELING_TEAM_GROUP_ID, true]]);
+const modelingGroupTagInflight = new Set<string>();
+
+function extractBoundGroupId(sessionId: string | null | undefined): string | null {
+  if (!sessionId) return null;
   const sessionRuntime = useSessionStore.getState().runtimes[sessionId];
   if (sessionRuntime?.mode === 'team') {
-    if (sessionRuntime.agentGroupBinding?.trim() === MODELING_TEAM_GROUP_ID) return true;
-    if (sessionRuntime.agentGroupBindingPending?.trim() === MODELING_TEAM_GROUP_ID) return true;
+    const direct =
+      sessionRuntime.agentGroupBinding?.trim() || sessionRuntime.agentGroupBindingPending?.trim();
+    if (direct) return direct;
     const intent = sessionRuntime.agentGroupSelectionIntent;
-    if (intent?.kind === 'select' && intent.id?.trim() === MODELING_TEAM_GROUP_ID) return true;
+    if (intent?.kind === 'select' && intent.id?.trim()) return intent.id.trim();
   }
   const teamRuntime = useTeamSelectorStore.getState().runtimes[sessionId];
   if (teamRuntime) {
     const activeTeam = teamRuntime.teams.find((t) => t.team_id === teamRuntime.selectedTeamId);
-    if (activeTeam?.agent_group_name?.trim() === MODELING_TEAM_GROUP_ID) return true;
+    const name = activeTeam?.agent_group_name?.trim();
+    if (name) return name;
+  }
+  return null;
+}
+
+function hasModelingTag(rawTags: unknown): boolean {
+  if (!Array.isArray(rawTags)) return false;
+  const wanted = new Set(MODELING_STUDIO_TAGS.map((t) => t.toLowerCase()));
+  for (const tag of rawTags) {
+    if (typeof tag === 'string' && wanted.has(tag.trim().toLowerCase())) return true;
+    if (tag && typeof tag === 'object') {
+      for (const val of Object.values(tag as Record<string, unknown>)) {
+        if (typeof val === 'string' && wanted.has(val.trim().toLowerCase())) return true;
+      }
+    }
   }
   return false;
 }
 
-const STAGE_BADGE_SUBTITLE: Record<string, string> = {
-  idle: '等待上传资料',
-  stage0_pending: '资料待整理',
-  stage1_map_reduce: '专家会诊中',
-  stage1_awaiting_blueprint: '草稿 · 方案待确认',
-  stage2_generate: '模型生成中',
-  stage3_verify: '自动检查完成',
-  stage3_heal: '问题自动修复中',
-  stage5_optimize: '经验签批 / 优化中',
-  published: '已正式发布',
-};
+/** True whenever a session has an active modeling workspace OR uses a modeling-tagged AgentGroup. */
+export function isModelingSessionActive(sessionId: string | null | undefined): boolean {
+  if (!sessionId || sessionId === 'new') return false;
+  const st = useModelingStudioStore.getState().sessions[sessionId];
+  if (st?.active) return true;
+  const groupId = extractBoundGroupId(sessionId);
+  if (!groupId) return false;
+  if (groupId === MODELING_TEAM_GROUP_ID) return true;
+  return modelingGroupTagCache.get(groupId) === true;
+}
+
+/** Backwards-compatible alias for callers importing the previous helper name. */
+export const isSessionBoundToModelingTeam = isModelingSessionActive;
 
 export function ModelingStudioRuntime({ sessionId }: ApplicationPluginTaskRuntimeProps) {
   const sid = sessionId || 'new';
   const sessionState = useModelingStudioStore((s) => s.sessions[sid]);
   const loadSessionState = useModelingStudioStore((s) => s.loadSessionState);
   const openCitation = useModelingStudioStore((s) => s.openCitation);
+  const [tagProbeTick, setTagProbeTick] = useState(0);
 
-  const isModelingTeam = useSessionStore((s) => {
+  const boundGroupFromSession = useSessionStore((s) => {
     const rt = s.runtimes[sid];
-    if (rt?.mode !== 'team') return false;
-    if (rt.agentGroupBinding?.trim() === MODELING_TEAM_GROUP_ID) return true;
-    if (rt.agentGroupBindingPending?.trim() === MODELING_TEAM_GROUP_ID) return true;
+    if (rt?.mode !== 'team') return null;
+    const direct = rt.agentGroupBinding?.trim() || rt.agentGroupBindingPending?.trim();
+    if (direct) return direct;
     const intent = rt.agentGroupSelectionIntent;
-    return intent?.kind === 'select' && intent.id?.trim() === MODELING_TEAM_GROUP_ID;
+    return intent?.kind === 'select' && intent.id?.trim() ? intent.id.trim() : null;
   });
-  const selectedTeamGroup = useTeamSelectorStore((s) => {
+  const boundGroupFromTeam = useTeamSelectorStore((s) => {
     const rt = s.runtimes[sid];
     const team = rt?.teams.find((t) => t.team_id === rt.selectedTeamId);
     return team?.agent_group_name?.trim() || null;
   });
-  const modelingTeamEnabled = isModelingTeam || selectedTeamGroup === MODELING_TEAM_GROUP_ID;
+  const boundGroupId = boundGroupFromSession || boundGroupFromTeam;
+
+  // Probe tags for any user-created / cloned custom AgentGroup once so tagged groups auto-enable Studio UI.
+  useEffect(() => {
+    if (!boundGroupId || modelingGroupTagCache.has(boundGroupId) || modelingGroupTagInflight.has(boundGroupId)) {
+      return;
+    }
+    modelingGroupTagInflight.add(boundGroupId);
+    void webRequest<{ tags?: unknown; card?: { tags?: unknown } }>('agent_groups.show', { id: boundGroupId })
+      .then((payload) => {
+        const matched = hasModelingTag(payload?.tags) || hasModelingTag(payload?.card?.tags);
+        modelingGroupTagCache.set(boundGroupId, matched);
+        if (matched) setTagProbeTick((n) => n + 1);
+      })
+      .catch(() => {
+        modelingGroupTagCache.set(boundGroupId, false);
+      })
+      .finally(() => {
+        modelingGroupTagInflight.delete(boundGroupId);
+      });
+  }, [boundGroupId]);
+
+  const groupMatched = Boolean(boundGroupId && modelingGroupTagCache.get(boundGroupId) === true);
+  const studioEnabled = Boolean(sessionState?.active || groupMatched);
 
   const messageCount = useChatStore((s) => s.runtimes[sid]?.messages?.length ?? 0);
   const isProcessing = useChatStore((s) => Boolean(s.runtimes[sid]?.isProcessing));
 
-  // Sync persisted backend workspace state whenever switched to modeling_team or turn settles
+  // Sync persisted workspace state on session switch or turn settle.
+  // Also checks untagged/custom groups once per turn settle so calling any modeling MCP tool auto-activates Studio UI.
   useEffect(() => {
-    if (!modelingTeamEnabled || !sid || sid === 'new') return;
+    if (!sid || sid === 'new') return;
+    if (!studioEnabled && messageCount === 0) return;
     void loadSessionState(sid);
-  }, [modelingTeamEnabled, sid, messageCount, isProcessing, loadSessionState]);
+  }, [studioEnabled, sid, messageCount, isProcessing, tagProbeTick, loadSessionState]);
 
-  // 2-second live polling while the team or concurrent tools are running so progress bars & right panel grow live
+  // Live polling while a turn or concurrent tool job is running.
   const progressRunning = Boolean(sessionState?.progress?.running);
+  const progressUpdatedAt = sessionState?.progress?.updated_at ?? 0;
+  const pollRef = useRef<{ updatedAt: number; stalePolls: number }>({ updatedAt: 0, stalePolls: 0 });
+  const [progressStale, setProgressStale] = useState(false);
   useEffect(() => {
-    if (!modelingTeamEnabled || !sid || sid === 'new') return;
-    if (!isProcessing && !progressRunning) return;
+    pollRef.current = { updatedAt: progressUpdatedAt, stalePolls: 0 };
+    setProgressStale(false);
+  }, [sid, progressUpdatedAt, isProcessing]);
+  useEffect(() => {
+    if (!studioEnabled || !sid || sid === 'new') return;
+    if (!isProcessing && (!progressRunning || progressStale)) return;
     const timer = window.setInterval(() => {
+      if (!isProcessing && progressRunning) {
+        const current = useModelingStudioStore.getState().sessions[sid]?.progress?.updated_at ?? 0;
+        if (current !== pollRef.current.updatedAt) {
+          pollRef.current = { updatedAt: current, stalePolls: 0 };
+        } else {
+          pollRef.current.stalePolls += 1;
+          if (pollRef.current.stalePolls >= 3) {
+            setProgressStale(true);
+            return;
+          }
+        }
+      }
       void loadSessionState(sid);
-    }, 2000);
+    }, 1500);
     return () => window.clearInterval(timer);
-  }, [modelingTeamEnabled, sid, isProcessing, progressRunning, loadSessionState]);
+  }, [studioEnabled, sid, isProcessing, progressRunning, progressStale, loadSessionState]);
 
   // Register modeling-source:// URI citation locator
   useEffect(() => {
@@ -108,27 +178,11 @@ export function ModelingStudioRuntime({ sessionId }: ApplicationPluginTaskRuntim
     });
   }, [openCitation, sid]);
 
-  // Register right-panel domain tabs strictly when session is bound to modeling_team AND has real workspace state
+  // Register all 3 Modeling Studio right-panel tabs whenever session is modeling-active (no stage gating!).
   useEffect(() => {
     const panel = useApplicationTaskPanelStore.getState();
 
-    const isTabVisible = (targetSid: string | null) => {
-      if (!targetSid || !isSessionBoundToModelingTeam(targetSid)) return false;
-      const st = useModelingStudioStore.getState().sessions[targetSid];
-      return Boolean(st?.active && (st.model_view || st.blueprint || st.analysis));
-    };
-
-    const hasDiff = (targetSid: string | null) => {
-      if (!targetSid || !isSessionBoundToModelingTeam(targetSid)) return false;
-      const st = useModelingStudioStore.getState().sessions[targetSid];
-      return Boolean(st?.active && st.diff_review && st.diff_review.commits.length > 0);
-    };
-
-    const hasEval = (targetSid: string | null) => {
-      if (!targetSid || !isSessionBoundToModelingTeam(targetSid)) return false;
-      const st = useModelingStudioStore.getState().sessions[targetSid];
-      return Boolean(st?.active && st.evaluation);
-    };
+    const isVisible = (targetSid: string | null) => isModelingSessionActive(targetSid);
 
     const activeCommit = sessionState?.diff_review?.commits.find(
       (c) => c.id === sessionState.diff_review?.active_commit_id,
@@ -140,7 +194,7 @@ export function ModelingStudioRuntime({ sessionId }: ApplicationPluginTaskRuntim
       label: '模型视图',
       icon: <Network size={14} />,
       order: 60,
-      visible: isTabVisible,
+      visible: isVisible,
       render: ({ sessionId: tabSid }) => <ModelViewTab sessionId={tabSid} />,
     });
 
@@ -152,7 +206,7 @@ export function ModelingStudioRuntime({ sessionId }: ApplicationPluginTaskRuntim
       badge: activeCommit ? `+${activeCommit.added} -${activeCommit.deleted}` : undefined,
       badgeTone: 'default',
       order: 61,
-      visible: hasDiff,
+      visible: isVisible,
       render: ({ sessionId: tabSid }) => <DiffReviewTab sessionId={tabSid} />,
     });
 
@@ -162,7 +216,7 @@ export function ModelingStudioRuntime({ sessionId }: ApplicationPluginTaskRuntim
       label: '效果验证',
       icon: <BarChart3 size={14} />,
       order: 62,
-      visible: hasEval,
+      visible: isVisible,
       render: ({ sessionId: tabSid }) => <EvalViewTab sessionId={tabSid} />,
     });
 
@@ -172,41 +226,44 @@ export function ModelingStudioRuntime({ sessionId }: ApplicationPluginTaskRuntim
       p.unregisterTab(MODELING_TAB_DIFF);
       p.unregisterTab(MODELING_TAB_EVAL);
     };
-  }, [sessionState?.stage, sessionState?.diff_review, modelingTeamEnabled]);
+  }, [sessionState?.active, sessionState?.diff_review, studioEnabled, tagProbeTick]);
 
-  // Populate native WorkSwarm "产物" and "参考信息" sections strictly from real session files/artifacts
+  // Populate native WorkSwarm "产物" and "参考信息" sections strictly from workspace facts & real files
   useEffect(() => {
     const panel = useApplicationTaskPanelStore.getState();
-    if (!modelingTeamEnabled || !sessionState?.active) {
+    if (!studioEnabled || !sessionState?.active) {
       panel.setSessionArtifacts(sid, MODELING_PLUGIN_ID, []);
       panel.setSessionReferences(sid, MODELING_PLUGIN_ID, []);
       return;
     }
 
-    const artifacts: ApplicationPluginPanelItem[] = [];
-    const subtitle =
-      sessionState.stage === 'published'
-        ? `已发布 · ${sessionState.published?.version || sessionState.target_version}`
-        : sessionState.model_view?.stats_pills?.length
+    const wf = sessionState.workspace_facts;
+    const isPublished = Boolean(wf?.published || sessionState.published?.action === 'publish');
+    const subtitle = isPublished
+      ? `已发布 · ${sessionState.published?.version || wf?.published_version || sessionState.target_version}`
+      : wf?.summary_text ||
+        (sessionState.model_view?.stats_pills?.length
           ? sessionState.model_view.stats_pills.slice(0, 3).join(' · ')
-          : STAGE_BADGE_SUBTITLE[sessionState.stage] || '建模进行中';
+          : '工作区已就绪');
 
-    artifacts.push({
-      id: `artifact-model-${sid}`,
-      title: `${sessionState.model_name} ${sessionState.target_version}`,
-      subtitle,
-      badge: '模',
-      badgeTone: sessionState.stage === 'published' ? 'success' : 'accent',
-      meta: '↗',
-      onClick: () =>
-        openApplicationTaskPanelTab(
-          sessionState.evaluation
-            ? MODELING_TAB_EVAL
-            : sessionState.diff_review?.commits.length
-              ? MODELING_TAB_DIFF
-              : MODELING_TAB_VIEW,
-        ),
-    });
+    const artifacts: ApplicationPluginPanelItem[] = [
+      {
+        id: `artifact-model-${sid}`,
+        title: `${sessionState.model_name} ${sessionState.target_version}`,
+        subtitle,
+        badge: '模',
+        badgeTone: isPublished ? 'success' : 'accent',
+        meta: '↗',
+        onClick: () =>
+          openApplicationTaskPanelTab(
+            sessionState.evaluation
+              ? MODELING_TAB_EVAL
+              : sessionState.diff_review?.commits.length
+                ? MODELING_TAB_DIFF
+                : MODELING_TAB_VIEW,
+          ),
+      },
+    ];
 
     const references: ApplicationPluginPanelItem[] = [];
     for (const [idx, file] of (sessionState.uploaded_files || []).entries()) {
@@ -256,7 +313,12 @@ export function ModelingStudioRuntime({ sessionId }: ApplicationPluginTaskRuntim
       p.setSessionArtifacts(sid, MODELING_PLUGIN_ID, []);
       p.setSessionReferences(sid, MODELING_PLUGIN_ID, []);
     };
-  }, [sid, sessionState, modelingTeamEnabled, openCitation]);
+  }, [sid, sessionState, studioEnabled, openCitation]);
 
-  return <SourceCitationModal sessionId={sid} />;
+  return (
+    <>
+      <SourceCitationModal sessionId={sid} />
+      <ExpertModelsModal sessionId={sid} />
+    </>
+  );
 }

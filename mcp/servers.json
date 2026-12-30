@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "default_transport": "streamable-http",
+  "groups": {
+    "modeling-admin": {
+      "slug": "admin",
+      "path": "/mcp/admin",
+      "display_name": {
+        "zh": "建模管理与准备",
+        "en": "Modeling Admin"
+      },
+      "description": "一次性幂等资料准备与人工方案确认、经验签批、版本发布治理（默认仅授权负责人）。",
+      "tools": [
+        "modeling_prepare_sources",
+        "modeling_map_extract_chunks",
+        "modeling_submit_blueprint",
+        "modeling_confirm_blueprint",
+        "modeling_submit_experience",
+        "modeling_commit_experience",
+        "modeling_publish_version"
+      ]
+    },
+    "modeling-author": {
+      "slug": "author",
+      "path": "/mcp/author",
+      "display_name": {
+        "zh": "模型构建与修复",
+        "en": "Modeling Author"
+      },
+      "description": "唯一具备工作区模型写入权限的工具组：生成与编写本体、业务实例、计算步骤、批量修复、局部补丁与优化飞轮。",
+      "tools": [
+        "modeling_write_artifact",
+        "modeling_batch_generate_artifacts",
+        "modeling_extract_abox_instances",
+        "modeling_plan_compute_modules",
+        "modeling_generate_compute_unit",
+        "modeling_batch_heal_artifacts",
+        "modeling_apply_surgical_diff",
+        "modeling_run_evolution_flywheel"
+      ]
+    },
+    "modeling-evidence": {
+      "slug": "evidence",
+      "path": "/mcp/evidence",
+      "display_name": {
+        "zh": "原件查证与质检",
+        "en": "Modeling Evidence"
+      },
+      "description": "严格只读：可按段落与行号查证上传原件，执行全量模型规范校验与独立裁判评分。",
+      "tools": [
+        "modeling_read_chunk",
+        "modeling_read_source_line",
+        "modeling_run_verify",
+        "modeling_grade_answers"
+      ]
+    },
+    "modeling-consume": {
+      "slug": "consume",
+      "path": "/mcp/consume",
+      "display_name": {
+        "zh": "模型只读消费",
+        "en": "Modeling Consume"
+      },
+      "description": "严格只读且不接触原始上传文档：查工作区状态、查只读数据副本、检索本体/业务实例、试算与隔离作答。",
+      "tools": [
+        "modeling_get_status",
+        "modeling_query_snapshot",
+        "modeling_search_ontology",
+        "modeling_query_abox",
+        "modeling_get_instances",
+        "modeling_run_compute_unit",
+        "modeling_ask_consumer",
+        "modeling_batch_answer_cases"
+      ]
+    }
+  }
+}

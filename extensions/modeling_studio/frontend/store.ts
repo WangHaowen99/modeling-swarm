@@ -6,52 +6,85 @@ import { submitHostPromptFromPlugin } from '../../../channels/web/frontend/src/a
 import type {
   ModelingCitation,
   ModelingConsumerAskResult,
+  ModelingExpertModelsPayload,
   ModelingSessionState,
   ModelingSourceExcerpt,
-  ModelingStageId,
 } from './types';
 
 export const MODELING_PLUGIN_ID = 'modeling-studio';
 export const MODELING_TEAM_GROUP_ID = 'modeling_team';
+export const MODELING_STUDIO_TAGS = ['modeling-studio', '建模工作室'] as const;
 export const MODELING_TAB_VIEW = 'plugin:modeling-view' as const;
 export const MODELING_TAB_DIFF = 'plugin:modeling-diff' as const;
 export const MODELING_TAB_EVAL = 'plugin:modeling-eval' as const;
 
 let taskSequence = 1;
 
-const STAGE_DETAIL: Record<ModelingStageId, string> = {
-  idle: '已进入建模专家团，上传业务资料即可开始建模',
-  stage0_pending: '等待整理上传资料',
-  stage1_map_reduce: '专家团正在通读资料并讨论建模方案',
-  stage1_awaiting_blueprint: '方案已整理就绪，等待你确认',
-  stage2_generate: '方案已确认，正在并发批量生成模型',
-  stage3_verify: '自动质量检查已完成',
-  stage3_heal: '正在针对问题条目进行自动修复',
-  stage5_optimize: '等待确认经验补充或局部微调',
-  published: '模型版本已正式发布',
-};
+// Per-session signature caches so repeated 2s polls with identical payloads
+// never replace the session object (which would re-render every card and panel).
+const stateSignatureBySession = new Map<string, string>();
+const taskSignatureBySession = new Map<string, string>();
+
+function signatureOf(value: unknown): string {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(Date.now());
+  }
+}
+
+function summarizeWorkspaceFacts(state: ModelingSessionState): string {
+  const wf = state.workspace_facts;
+  if (state.published?.action === 'publish' && state.published.version) {
+    return `已发布 ${state.published.version}`;
+  }
+  if (wf?.summary_text) {
+    return wf.summary_text;
+  }
+  return '工作区已就绪';
+}
 
 function syncTaskProgress(sessionId: string, state: ModelingSessionState): void {
   if (!sessionId || sessionId === 'new' || !state.active) return;
   const hostStatus =
-    state.task_status === 'completed'
+    state.published?.action === 'publish' || state.task_status === 'completed'
       ? 'completed'
       : state.task_status === 'awaiting_input'
         ? 'awaiting_input'
-        : state.task_status === 'in_progress'
+        : state.progress?.running || state.task_status === 'in_progress'
           ? 'running'
           : 'queued';
 
+  const title = `${state.model_name} ${state.target_version}`;
+  const detail = state.published?.summary || summarizeWorkspaceFacts(state);
+  const steps = (state.steps || []).map((s) => ({ id: s.id, content: s.content, status: s.status }));
+  const taskSig = signatureOf({ title, hostStatus, detail, steps });
+  if (taskSignatureBySession.get(sessionId) === taskSig) return;
+  taskSignatureBySession.set(sessionId, taskSig);
   useApplicationTaskStore.getState().upsert(sessionId, {
     id: `modeling-session-${sessionId}`,
     pluginId: MODELING_PLUGIN_ID,
-    title: `${state.model_name} ${state.target_version}`,
+    title,
     status: hostStatus,
     sequence: ++taskSequence,
-    detail: state.published?.summary || STAGE_DETAIL[state.stage] || '',
+    detail,
     createdAt: Date.now(),
-    steps: state.steps.map((s) => ({ id: s.id, content: s.content, status: s.status })),
+    steps,
   });
+}
+
+function applySessionState(
+  sessionId: string,
+  state: ModelingSessionState,
+  set: (partial: Partial<ModelingStudioStoreState> | ((prev: ModelingStudioStoreState) => Partial<ModelingStudioStoreState>)) => void,
+): ModelingSessionState {
+  const sig = signatureOf(state);
+  if (stateSignatureBySession.get(sessionId) !== sig) {
+    stateSignatureBySession.set(sessionId, sig);
+    set((prev) => ({ sessions: { ...prev.sessions, [sessionId]: state } }));
+  }
+  syncTaskProgress(sessionId, state);
+  return state;
 }
 
 interface ModelingStudioStoreState {
@@ -68,6 +101,11 @@ interface ModelingStudioStoreState {
   askResult: ModelingConsumerAskResult | null;
   askLoading: boolean;
   askError: string | null;
+  expertModels: ModelingExpertModelsPayload | null;
+  expertModelsLoading: boolean;
+  expertModelsSaving: boolean;
+  expertModelsError: string | null;
+  expertModelsModalOpen: boolean;
 
   loadSessionState: (sessionId: string) => Promise<ModelingSessionState | null>;
   submitBlueprintConfirmation: (
@@ -81,7 +119,18 @@ interface ModelingStudioStoreState {
     approver: string,
     revisions?: Record<string, string>,
   ) => Promise<ModelingSessionState | null>;
-  publishModel: (sessionId: string, action?: 'publish' | 'discard') => Promise<ModelingSessionState | null>;
+  publishModel: (
+    sessionId: string,
+    action?: 'publish' | 'discard',
+    options?: { version?: string; force?: boolean },
+  ) => Promise<ModelingSessionState | null>;
+  loadExpertModels: (sessionId?: string | null) => Promise<ModelingExpertModelsPayload | null>;
+  saveExpertModels: (
+    sessionId: string | null,
+    mapping: Record<string, string>,
+  ) => Promise<ModelingExpertModelsPayload | null>;
+  openExpertModelsModal: (sessionId?: string | null) => Promise<void>;
+  closeExpertModelsModal: () => void;
   askModelConsumer: (sessionId: string, question: string) => Promise<ModelingConsumerAskResult | null>;
   runEvolutionFlywheel: (sessionId: string) => Promise<ModelingSessionState | null>;
 
@@ -137,6 +186,11 @@ export const useModelingStudioStore = createSimpleStore((set) => ({
   askResult: null,
   askLoading: false,
   askError: null,
+  expertModels: null,
+  expertModelsLoading: false,
+  expertModelsSaving: false,
+  expertModelsError: null,
+  expertModelsModalOpen: false,
 
   loadSessionState: async (sessionId) => {
     if (!sessionId || sessionId === 'new') return null;
@@ -145,11 +199,7 @@ export const useModelingStudioStore = createSimpleStore((set) => ({
         session_id: sessionId,
       });
       if (res?.state) {
-        set((prev) => ({
-          sessions: { ...prev.sessions, [sessionId]: res.state },
-        }));
-        syncTaskProgress(sessionId, res.state);
-        return res.state;
+        return applySessionState(sessionId, res.state, set);
       }
       return null;
     } catch {
@@ -168,16 +218,14 @@ export const useModelingStudioStore = createSimpleStore((set) => ({
         },
       });
       if (res?.state) {
-        set((prev) => ({
-          sessions: { ...prev.sessions, [sessionId]: res.state },
-        }));
+        applySessionState(sessionId, res.state, set);
       }
       const prompt = [
         '我已确认《建模方案确认卡》：',
         `- 业务对象范围：${choices.boundary_text.trim() || '按方案默认范围执行'}`,
         `- 结构组织方式：${choices.segmentation_label || choices.segmentation_mode}`,
         '',
-        '请立即调用 `modeling_confirm_blueprint` 锁定命名表，接着使用 `modeling_batch_generate_artifacts` 并发批量生成模型文件，完成后调用 `modeling_run_verify` 执行独立质量检查。',
+        '请按以上确认结果调用 `modeling_confirm_blueprint` 锁定术语表，并按当前任务需要推进构建与验证。',
       ].join('\n');
       await submitHostPromptFromPlugin(prompt, { sessionId });
     } catch (err) {
@@ -191,7 +239,7 @@ export const useModelingStudioStore = createSimpleStore((set) => ({
     set({ busyAction: 'optimize', error: null });
     try {
       const prompt =
-        '请围绕当前模型验收结果，说明值得继续优化的薄弱环节或需补充的一线业务经验；若涉及脱敏经验沉淀，请调用 `modeling_submit_experience` 生成经验签批卡交由我审批。';
+        '请围绕当前模型质量检查结果，说明值得继续优化的薄弱环节或需补充的一线业务经验；若涉及脱敏经验沉淀，请调用 `modeling_submit_experience` 生成经验签批卡交由我审批。';
       await submitHostPromptFromPlugin(prompt, { sessionId });
     } catch (err) {
       set({ error: err instanceof Error ? err.message : '发送优化请求失败' });
@@ -210,12 +258,8 @@ export const useModelingStudioStore = createSimpleStore((set) => ({
         revisions: revisions || {},
       });
       if (res?.state) {
-        set((prev) => ({
-          sessions: { ...prev.sessions, [sessionId]: res.state },
-          busyAction: null,
-        }));
-        syncTaskProgress(sessionId, res.state);
-        return res.state;
+        set({ busyAction: null });
+        return applySessionState(sessionId, res.state, set);
       }
       set({ busyAction: null });
       return null;
@@ -228,20 +272,18 @@ export const useModelingStudioStore = createSimpleStore((set) => ({
     }
   },
 
-  publishModel: async (sessionId, action = 'publish') => {
+  publishModel: async (sessionId, action = 'publish', options) => {
     set({ busyAction: 'publish', error: null });
     try {
       const res = await webRequest<{ state: ModelingSessionState }>('modeling.studio.publish', {
         session_id: sessionId,
         action,
+        ...(options?.version ? { version: options.version } : {}),
+        ...(options?.force ? { force: true } : {}),
       });
       if (res?.state) {
-        set((prev) => ({
-          sessions: { ...prev.sessions, [sessionId]: res.state },
-          busyAction: null,
-        }));
-        syncTaskProgress(sessionId, res.state);
-        return res.state;
+        set({ busyAction: null });
+        return applySessionState(sessionId, res.state, set);
       }
       set({ busyAction: null });
       return null;
@@ -290,12 +332,8 @@ export const useModelingStudioStore = createSimpleStore((set) => ({
         { timeoutMs: 600_000 },
       );
       if (res?.state) {
-        set((prev) => ({
-          sessions: { ...prev.sessions, [sessionId]: res.state },
-          busyAction: null,
-        }));
-        syncTaskProgress(sessionId, res.state);
-        return res.state;
+        set({ busyAction: null });
+        return applySessionState(sessionId, res.state, set);
       }
       set({ busyAction: null });
       return null;
@@ -352,5 +390,61 @@ export const useModelingStudioStore = createSimpleStore((set) => ({
       citationExcerpt: null,
       citationLoading: false,
       citationError: null,
+    }),
+
+  loadExpertModels: async (sessionId) => {
+    set({ expertModelsLoading: true, expertModelsError: null });
+    try {
+      const res = await webRequest<ModelingExpertModelsPayload>('modeling.studio.models.get', {
+        ...(sessionId && sessionId !== 'new' ? { session_id: sessionId } : {}),
+      });
+      set({ expertModels: res, expertModelsLoading: false });
+      return res;
+    } catch (err) {
+      set({
+        expertModelsLoading: false,
+        expertModelsError: err instanceof Error ? err.message : '读取专家模型配置失败',
+      });
+      return null;
+    }
+  },
+
+  saveExpertModels: async (sessionId, mapping) => {
+    set({ expertModelsSaving: true, expertModelsError: null });
+    try {
+      const res = await webRequest<ModelingExpertModelsPayload>('modeling.studio.models.set', {
+        ...(sessionId && sessionId !== 'new' ? { session_id: sessionId } : {}),
+        expert_models: mapping,
+      });
+      set({ expertModels: res, expertModelsSaving: false });
+      return res;
+    } catch (err) {
+      set({
+        expertModelsSaving: false,
+        expertModelsError: err instanceof Error ? err.message : '保存专家模型配置失败',
+      });
+      return null;
+    }
+  },
+
+  openExpertModelsModal: async (sessionId) => {
+    set({ expertModelsModalOpen: true, expertModelsError: null });
+    try {
+      const res = await webRequest<ModelingExpertModelsPayload>('modeling.studio.models.get', {
+        ...(sessionId && sessionId !== 'new' ? { session_id: sessionId } : {}),
+      });
+      set({ expertModels: res, expertModelsLoading: false });
+    } catch (err) {
+      set({
+        expertModelsLoading: false,
+        expertModelsError: err instanceof Error ? err.message : '读取专家模型配置失败',
+      });
+    }
+  },
+
+  closeExpertModelsModal: () =>
+    set({
+      expertModelsModalOpen: false,
+      expertModelsError: null,
     }),
 }));
