@@ -94,10 +94,11 @@ CONTRACT_TEMPLATES: dict[str, str] = {
 
 SPECIALIST_CONTRACT_REMINDERS: dict[str, str] = {
     "data_explorer": (
-        "【输入输出契约】输入：snapshot.sqlite 与表结构画像；"
-        "输出：在团队共享输出目录落盘 `data_exploration_report.json`，必须包含标准键 "
-        "`summary`、`tables`（每项含 `table_name`、`columns`、`row_count`）、`relationships`、`issues`。"
-        "Guard Rail 会在写入与完成任务时强校验，格式不符将被拦截并要求重写。"
+        "【输入输出契约（强制）】输入：`modeling_query_snapshot` 只读 SQL 查 `snapshot.sqlite` 与 `modeling_get_status`；"
+        "输出：必须将标准 JSON 写入团队共享工作区 `artifacts/data_exploration_report.json`（或 `outputs/data_exploration_report.json`），"
+        "字段：`summary`（字符串）、`tables`（数组，每项必须用 `table_name`、`row_count`、`column_count`、`columns`[仅列 <=10 个主键/外键/核心业务列]、`primary_key`、`notes`[<=60字]）、"
+        "`relationships`（数组，仅列 <=15 条核心跨表关联，含 `left_table`/`right_table`/`join_keys`/`desc`，切勿枚举笛卡尔两两组合）、`issues`（字符串数组）。"
+        "**务必控制 JSON 体积 < 6KB（紧凑 JSON），避免单次 write_file 参数超长截断！** Guard Rail 会在写入和完结任务时实时校验，不合格将直接拦截并要求重新生成。"
     ),
     "spec_reader": (
         "【输入输出契约】输入：resource/ 文档切片与原文行号；"

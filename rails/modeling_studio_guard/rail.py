@@ -210,9 +210,9 @@ def _read_team_state_from_db(sid: str, ws: Path | None = None) -> dict[str, Any]
                 candidates.append(parent / ".agent_teams" / "team.db")
                 break
     try:
-        from jiuwenswarm.common.paths import get_data_dir
+        from jiuwenswarm.common.utils import get_domain_data_dir
 
-        candidates.append(Path(get_data_dir()) / "domain" / ".agent_teams" / "team.db")
+        candidates.append(Path(get_domain_data_dir()) / ".agent_teams" / "team.db")
     except Exception:
         pass
 
@@ -470,7 +470,7 @@ _TASK_COMPLETE_BASE_TOOLS = frozenset({
 })
 
 
-def _get_team_workspace_dirs(sid: str, agent: Any = None) -> list[Path]:
+def _get_team_workspace_dirs(sid: str, agent: Any = None, ws: Path | None = None) -> list[Path]:
     """Return candidate team-workspace directories for the active modeling team session."""
     dirs: list[Path] = []
     seen: set[str] = set()
@@ -487,20 +487,42 @@ def _get_team_workspace_dirs(sid: str, agent: Any = None) -> list[Path]:
             seen.add(key)
             dirs.append(rp)
 
+    team_names: list[str] = []
     if agent is not None:
         cfg = getattr(agent, "_agent_config", None) or getattr(agent, "config", None)
-        aw = getattr(cfg, "workspace", None) if cfg is not None else None
-        aw_root = getattr(aw, "root_path", None) if aw is not None else None
-        if aw_root:
-            p = Path(str(aw_root))
-            _add(p)
-            if p.name != "team-workspace" and (p / "team-workspace").is_dir():
-                _add(p / "team-workspace")
-    if sid:
-        try:
-            from jiuwenswarm.common.paths import get_domain_root
+        for aw in (
+            getattr(cfg, "workspace", None) if cfg is not None else None,
+            getattr(agent, "workspace", None),
+            getattr(agent, "_workspace", None),
+        ):
+            aw_root = getattr(aw, "root_path", None) if aw is not None else None
+            if aw_root:
+                p = Path(str(aw_root))
+                _add(p)
+                if p.name != "team-workspace" and (p / "team-workspace").is_dir():
+                    _add(p / "team-workspace")
+        backend = _get_active_team_backend(agent)
+        tn = str(getattr(backend, "team_name", "") or "").strip() if backend is not None else ""
+        if tn:
+            team_names.append(tn)
 
-            _add(Path(get_domain_root()) / ".agent_teams" / f"jiuwen_team_{sid}" / "team-workspace")
+    if sid and f"jiuwen_team_{sid}" not in team_names:
+        team_names.append(f"jiuwen_team_{sid}")
+
+    if ws is not None and team_names:
+        for parent in ws.parents:
+            if parent.name == "domain":
+                for tn in team_names:
+                    _add(parent / ".agent_teams" / tn / "team-workspace")
+                break
+
+    if team_names:
+        try:
+            from jiuwenswarm.common.utils import get_domain_data_dir
+
+            dom = Path(get_domain_data_dir())
+            for tn in team_names:
+                _add(dom / ".agent_teams" / tn / "team-workspace")
         except Exception:
             pass
     return dirs
@@ -596,7 +618,7 @@ def _validate_specialist_completion(
         return None
     st = engine.get_session_state(sid) if sid else {}
     facts = st.get("workspace_facts") or engine.compute_workspace_facts(ws, st)
-    tw_dirs = _get_team_workspace_dirs(sid, agent=agent)
+    tw_dirs = _get_team_workspace_dirs(sid, agent=agent, ws=ws)
     search_dirs = [*tw_dirs, ws]
 
     def _require_json_handoff(kind: str) -> str | None:
@@ -1383,7 +1405,7 @@ class ModelingStudioGuardRail(DeepAgentRail):
             or base in ("member_complete_task", "complete_task", "finish_task")
         )
         if is_completing_task and member in contracts.SPECIALIST_CONTRACT_REMINDERS and ws_contract is not None:
-            summary_txt = str(parsed_args.get("summary") or parsed_args.get("note") or "")
+            summary_txt = f"{parsed_args.get('summary') or ''}\n{parsed_args.get('note') or ''}".strip()
             comp_err = _validate_specialist_completion(
                 member,
                 sid=sid,
@@ -1419,11 +1441,35 @@ class ModelingStudioGuardRail(DeepAgentRail):
     @staticmethod
     def _deny(ctx: AgentCallbackContext, message: str) -> None:
         logger.warning("ModelingStudioGuardRail blocked call: %s", message)
-        if hasattr(ctx, "extra") and isinstance(ctx.extra, dict):
-            ctx.extra["_skip_tool"] = True
         payload = {"ok": False, "blocked": True, "error": message}
         tool_inputs = ctx.inputs
+        tool_call = getattr(tool_inputs, "tool_call", None) if not isinstance(tool_inputs, dict) else tool_inputs.get("tool_call")
+        tool_call_id = str(getattr(tool_call, "id", "") or "") if tool_call is not None else ""
+        if hasattr(ctx, "extra") and isinstance(ctx.extra, dict):
+            ctx.extra["_skip_tool"] = True
+            if tool_call_id:
+                skip_map = ctx.extra.get("_skip_tool_calls")
+                if not isinstance(skip_map, dict):
+                    skip_map = {}
+                    ctx.extra["_skip_tool_calls"] = skip_map
+                skip_map[tool_call_id] = True
         if hasattr(tool_inputs, "tool_result"):
             tool_inputs.tool_result = payload
         elif isinstance(tool_inputs, dict):
             tool_inputs["tool_result"] = payload
+        # Populate ToolMessage so openjiuwen AbilityManager feeds the exact rejection reason back to the LLM
+        tool_msg_obj: Any = None
+        try:
+            from openjiuwen.core.foundation.llm import ToolMessage
+
+            tool_msg_obj = ToolMessage(
+                content=json.dumps(payload, ensure_ascii=False),
+                tool_call_id=tool_call_id,
+            )
+        except Exception:
+            tool_msg_obj = None
+        if tool_msg_obj is not None:
+            if hasattr(tool_inputs, "tool_msg"):
+                tool_inputs.tool_msg = tool_msg_obj
+            elif isinstance(tool_inputs, dict):
+                tool_inputs["tool_msg"] = tool_msg_obj

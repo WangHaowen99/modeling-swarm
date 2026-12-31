@@ -19,3 +19,5 @@
   }
   ```
 - 写入文件与标记任务完成时 Guard Rail 会自动校验该契约；不合格将被拦截，请立即按标准字段重写后再提交。
+
+**防截断精简约束**：单份 `data_exploration_report.json` 控制在 **6KB 以内**（紧凑 JSON）：每表 `column_count` 写实际总列数、`columns` 仅列 ≤ 10 个主键/外键/核心业务列、`notes` ≤ 60 字；`relationships` 仅保留 ≤ 15 条核心跨表主关联（勿枚举全量笛卡尔两两组合），确保一次 `write_file` 落盘成功。

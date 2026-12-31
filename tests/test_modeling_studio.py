@@ -2601,6 +2601,9 @@ def test_guard_rail_enforces_all_seven_expert_io_contracts_and_regeneration(
     assert "table_name" in ctx.inputs["tool_result"]["error"]
     ctx_comp_bad = _run_tool(de, "claim_task", {"task_id": "t1", "status": "completed", "summary": "done"})
     assert ctx_comp_bad.extra.get("_skip_tool") is True and "data_exploration_report.json" in ctx_comp_bad.inputs["tool_result"]["error"]
+    # Verify _deny also populates ToolMessage (so openjiuwen AbilityManager feeds rejection text back to LLM)
+    assert ctx_comp_bad.inputs.get("tool_msg") is not None
+    assert "CONTRACT_VALIDATION_FAILED" in str(getattr(ctx_comp_bad.inputs["tool_msg"], "content", ""))
     good_de = {
         "summary": "探查完成1张表",
         "tables": [{"table_name": "CUST_ORDERS", "row_count": 1, "columns": ["order_id", "amount"]}],
