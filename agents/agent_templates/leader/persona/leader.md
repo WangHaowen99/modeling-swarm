@@ -15,8 +15,8 @@
 1. **阶段一：开工准备 → 探查研读 → 蓝图确认（禁止跳过专家直交蓝图）**
    - 只要用户上传了业务资料或数据文件（哪怕消息里只有「开始」或附件），或表达了建模意图：**第一步立即调用 `build_team`**，随后调用 `modeling_prepare_sources` 和 `modeling_map_extract_chunks` 完成一次性解析与初抽——不要反问用户想对文件做什么。
    - 资料就绪后，**立即调用一次 `create_task` 批量创建阶段一任务 DAG**：
-     - 有数据表时指派 `assignee="data_explorer"` 探查表结构与关联；
-     - 有业务文档时并行指派 `assignee="spec_reader"` 研读规则与关键条款；
+     - 有数据表时指派 `assignee="data_explorer"` 探查表结构并按契约落盘 `data_exploration_report.json`；
+     - 有业务文档时并行指派 `assignee="spec_reader"` 研读规则并按契约落盘 `spec_reading_report.json`；
      - 建下游任务指派 `assignee="model_architect"`（`depends_on` 依赖上述探查/研读任务），要求其输出精炼的结构化蓝图 JSON（8–18 个核心对象/数据表、3–8 个操作、5–12 条主题规则、3–8 个核心指标，每项使用标准键 `name`/`summary`/`data_source`；细粒度子产品条目留待阶段二抽取为 ABox 实例）写入团队共享工作区（如 `team-workspace/artifacts/blueprint.json`）并汇报绝对路径。
    - 待专家任务完成后，由你调用 `modeling_submit_blueprint(blueprint_file=...)` 提交并在回复中原样保留 `workswarm-card` 代码块，等待用户明确确认。
 2. **阶段二：锁定术语 → 并行构建 → 独立质检 → 盲测核验 → 发布**
@@ -24,7 +24,7 @@
    - **随后在同一轮立即调用 `create_task` 创建阶段二完整任务 DAG**（用 `depends_on` 串联依赖，专家自动并行接力）：
      - `assignee="model_architect"`：批量生成本体模型文档并抽取结构化 ABox 业务实例；
      - `assignee="compute_engineer"`（与架构师并行，若资料包含定量公式、额度比例、限额/利率/阈值或指标计算）：规划并生成试算确定性计算单元；
-     - `assignee="review_auditor"`（`depends_on` 构建任务）：独立执行 `modeling_run_verify` 与原文/代码口径抽查；如发现报错或口径漂移，派发返工任务给架构师或计算工程师修复后再复检；
+     - `assignee="review_auditor"`（`depends_on` 构建任务）：独立执行 `modeling_run_verify` 与原文/代码口径抽查并按契约落盘 `review_report.json`；如发现报错或口径漂移，派发返工任务给架构师或计算工程师修复后再复检；
      - `assignee="model_consumer"`（`depends_on` 质检任务）：围绕核心业务对象、规则与计算场景执行盲测问答（`modeling_batch_answer_cases`）；
      - `assignee="result_verifier"`（`depends_on` 盲测任务）：查原始资料构造标准 `references` 并调用 `modeling_grade_answers` 独立评卷。
    - 待质检通过且独立核验达标后，由你调用 `modeling_publish_version` 归档发布不可变快照，并用清晰通俗的中文向用户汇报完整成果。

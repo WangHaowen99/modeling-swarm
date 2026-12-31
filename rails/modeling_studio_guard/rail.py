@@ -32,7 +32,7 @@ from openjiuwen.core.single_agent.prompts.builder import PromptSection
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.harness.rails.base import DeepAgentRail
 
-from jiuwenswarm.extensions.modeling_studio.backend import engine
+from jiuwenswarm.extensions.modeling_studio.backend import contracts, engine
 from jiuwenswarm.extensions.modeling_studio.backend.core.workspace_guard import (
     is_workspace_writable_path,
     record_blocked_write,
@@ -113,6 +113,7 @@ _CONSUMER_ALLOWED_BASE_TOOLS = frozenset({
     "broadcast_message",
     "claim_task",
     "complete_task",
+    "member_complete_task",
     "update_task",
     "list_tasks",
     "get_task",
@@ -159,6 +160,17 @@ def _normalize_member_id(raw: str, *, team_name: str = "") -> str:
         ("_team-leader", "_team_leader", "_leader")
     ):
         return "leader"
+    for known in (
+        "data_explorer",
+        "spec_reader",
+        "model_architect",
+        "compute_engineer",
+        "review_auditor",
+        "model_consumer",
+        "result_verifier",
+    ):
+        if low == known or low.endswith(f"_{known}") or low.endswith(f"-{known}"):
+            return known
     return s
 
 
@@ -448,6 +460,268 @@ def _is_inside_active_team_workspace(raw_target: str, sid: str, agent: Any = Non
     if team_name and f"/.agent_teams/{team_name}/" in norm:
         return True
     return False
+
+
+_TASK_COMPLETE_BASE_TOOLS = frozenset({
+    "claim_task",
+    "member_complete_task",
+    "complete_task",
+    "finish_task",
+})
+
+
+def _get_team_workspace_dirs(sid: str, agent: Any = None) -> list[Path]:
+    """Return candidate team-workspace directories for the active modeling team session."""
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path | None) -> None:
+        if p is None:
+            return
+        try:
+            rp = p.resolve()
+        except Exception:
+            return
+        key = str(rp).lower()
+        if key not in seen and rp.is_dir():
+            seen.add(key)
+            dirs.append(rp)
+
+    if agent is not None:
+        cfg = getattr(agent, "_agent_config", None) or getattr(agent, "config", None)
+        aw = getattr(cfg, "workspace", None) if cfg is not None else None
+        aw_root = getattr(aw, "root_path", None) if aw is not None else None
+        if aw_root:
+            p = Path(str(aw_root))
+            _add(p)
+            if p.name != "team-workspace" and (p / "team-workspace").is_dir():
+                _add(p / "team-workspace")
+    if sid:
+        try:
+            from jiuwenswarm.common.paths import get_domain_root
+
+            _add(Path(get_domain_root()) / ".agent_teams" / f"jiuwen_team_{sid}" / "team-workspace")
+        except Exception:
+            pass
+    return dirs
+
+
+def _load_workspace_schema_context(ws: Path | None) -> tuple[list[str], bool]:
+    """Return (known_table_names, has_text_documents) from prepared workspace metadata."""
+    known_tables: list[str] = []
+    has_documents = False
+    if ws is None:
+        return known_tables, has_documents
+    sp_path = ws / "resource" / "schema_profile.json"
+    if sp_path.is_file():
+        try:
+            sp = json.loads(sp_path.read_text(encoding="utf-8"))
+            tables = sp.get("tables") or {}
+            if isinstance(tables, dict):
+                known_tables = [str(k).strip() for k in tables.keys() if str(k).strip()]
+        except Exception:
+            pass
+    cm_path = ws / "resource" / "corpus_manifest.json"
+    if cm_path.is_file():
+        try:
+            cm = json.loads(cm_path.read_text(encoding="utf-8"))
+            docs = cm.get("documents") or []
+            has_documents = bool(docs)
+        except Exception:
+            pass
+    return known_tables, has_documents
+
+
+def _load_json_dict(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _coerce_json_arg(val: Any) -> Any:
+    if isinstance(val, str):
+        s = val.strip()
+        if s.startswith(("{", "[")):
+            try:
+                return json.loads(s)
+            except Exception:
+                return val
+    return val
+
+
+def _validate_contract_json_payload(
+    kind: str,
+    payload: Any,
+    *,
+    ws: Path | None = None,
+) -> list[str]:
+    known_tables, has_documents = _load_workspace_schema_context(ws)
+    if kind == "data_exploration_report":
+        return contracts.validate_data_exploration_report(payload, expected_tables=known_tables)
+    if kind == "spec_reading_report":
+        return contracts.validate_spec_reading_report(payload, has_documents=has_documents)
+    if kind == "blueprint":
+        return contracts.validate_blueprint_payload(
+            payload,
+            known_tables=known_tables,
+            has_documents=has_documents,
+            strict=True,
+        )
+    if kind == "compute_report":
+        return contracts.validate_compute_report(payload)
+    if kind == "review_report":
+        vr = _load_json_dict(ws / ".modeling-state" / "verify_report.json") if ws else None
+        return contracts.validate_review_report(payload, verify_report=vr)
+    if kind == "eval_references":
+        ans_payload = _load_json_dict(ws / ".modeling-state" / "eval_answers.json") if ws else None
+        answers = list(ans_payload.get("answers") or []) if ans_payload else None
+        return contracts.validate_eval_references_payload(payload, answers=answers)
+    return []
+
+
+def _validate_specialist_completion(
+    member: str,
+    *,
+    sid: str,
+    ws: Path | None,
+    agent: Any,
+    summary_text: str = "",
+) -> str | None:
+    """Enforce inter-expert output contract before allowing a specialist to mark its task completed."""
+    if ws is None:
+        return None
+    st = engine.get_session_state(sid) if sid else {}
+    facts = st.get("workspace_facts") or engine.compute_workspace_facts(ws, st)
+    tw_dirs = _get_team_workspace_dirs(sid, agent=agent)
+    search_dirs = [*tw_dirs, ws]
+
+    def _require_json_handoff(kind: str) -> str | None:
+        canonical = contracts.CANONICAL_FILES[kind]
+        fp = contracts.find_latest_handoff_json(search_dirs, kind, summary_text=summary_text)
+        if fp is None:
+            return contracts.format_contract_rejection(
+                kind,
+                [f"尚未在团队共享输出目录中找到合规交接文件 `{canonical}`。请先落盘该文件后再标记任务完成。"],
+            )
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return contracts.format_contract_rejection(
+                kind,
+                [f"交接文件 JSON 语法无效：{exc}"],
+                file_hint=str(fp),
+            )
+        errs = _validate_contract_json_payload(kind, data, ws=ws)
+        if errs:
+            return contracts.format_contract_rejection(kind, errs, file_hint=str(fp))
+        return None
+
+    if member == "data_explorer":
+        return _require_json_handoff("data_exploration_report")
+
+    if member == "spec_reader":
+        return _require_json_handoff("spec_reading_report")
+
+    if member == "model_architect":
+        if not bool(facts.get("blueprint_confirmed")):
+            return _require_json_handoff("blueprint")
+        if int(facts.get("artifact_count") or 0) <= 0:
+            return (
+                "CONTRACT_VALIDATION_FAILED：阶段二本体构建尚未落盘任何模型文档（`artifact_count == 0`）。"
+                "请先调用 `modeling_batch_generate_artifacts`（或 `modeling_write_artifact`）生成本体模型文档并按需抽取 ABox 实例后，再标记任务完成。"
+            )
+        return None
+
+    if member == "compute_engineer":
+        unit_count = int(facts.get("compute_unit_count") or 0)
+        fp = contracts.find_latest_handoff_json(search_dirs, "compute_report", summary_text=summary_text)
+        if fp is not None:
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return contracts.format_contract_rejection(
+                    "compute_report", [f"交接文件 JSON 语法无效：{exc}"], file_hint=str(fp)
+                )
+            errs = contracts.validate_compute_report(data)
+            if errs:
+                return contracts.format_contract_rejection("compute_report", errs, file_hint=str(fp))
+            if str(data.get("status") or "").lower() == "completed" and unit_count <= 0:
+                return contracts.format_contract_rejection(
+                    "compute_report",
+                    ['`compute_report.json` 声明 `status="completed"`，但工作区中尚未生成任何计算单元（`.modeling-state/compute_unit_*.json` 为 0）。请先调用 `modeling_generate_compute_unit` 生成并试算，或改为 `status="not_applicable"`。'],
+                    file_hint=str(fp),
+                )
+            return None
+        if unit_count >= 1:
+            return None
+        return contracts.format_contract_rejection(
+            "compute_report",
+            [
+                "工作区尚未生成任何计算单元，也未找到 `compute_report.json`。"
+                '请调用 `modeling_plan_compute_modules` + `modeling_generate_compute_unit` 生成试算，或若确无定量计算需求请落盘 `compute_report.json`（`status="not_applicable"`）后再完成任务。'
+            ],
+        )
+
+    if member == "review_auditor":
+        vr_path = ws / ".modeling-state" / "verify_report.json"
+        if not vr_path.is_file():
+            return (
+                "CONTRACT_VALIDATION_FAILED：质量复核员尚未执行 `modeling_run_verify`（缺少 `.modeling-state/verify_report.json`）。"
+                "请先调用 `modeling_run_verify` 完成全量规范校验并落盘 `review_report.json` 后，再标记任务完成。"
+            )
+        if bool(facts.get("needs_reverify")):
+            return (
+                "CONTRACT_VALIDATION_FAILED：模型文档在最近一次校验后已发生变更（`needs_reverify=true`）。"
+                "请重新调用 `modeling_run_verify` 并更新 `review_report.json` 后，再标记任务完成。"
+            )
+        return _require_json_handoff("review_report")
+
+    if member == "model_consumer":
+        published = bool(facts.get("published"))
+        if not published:
+            ans_path = ws / ".modeling-state" / "eval_answers.json"
+            if not ans_path.is_file():
+                return (
+                    "CONTRACT_VALIDATION_FAILED：阶段二盲测尚未生成答卷（缺少 `.modeling-state/eval_answers.json`）。"
+                    '请调用 `modeling_batch_answer_cases(cases=[{"id":"q1","question":"..."}, ...])` 完成盲测作答后再标记任务完成。'
+                )
+            try:
+                ans_data = json.loads(ans_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return f"CONTRACT_VALIDATION_FAILED：`.modeling-state/eval_answers.json` 无法解析：{exc}，请重新调用 `modeling_batch_answer_cases`。"
+            errs = contracts.validate_eval_answers_artifact(ans_data)
+            if errs:
+                return "CONTRACT_VALIDATION_FAILED：" + "；".join(errs)
+            return None
+        # Post-publication business Q&A: require substantive answer in summary
+        if len(str(summary_text or "").strip()) < 15:
+            return (
+                "CONTRACT_VALIDATION_FAILED：业务知识问答完成摘要过短或为空。"
+                "请基于已检索的模型内容在 `summary` 中给出完整、准确的业务解答后再标记任务完成。"
+            )
+        return None
+
+    if member == "result_verifier":
+        er_path = ws / ".modeling-state" / "eval_report.json"
+        if not er_path.is_file():
+            return (
+                "CONTRACT_VALIDATION_FAILED：结果核验员尚未产出独立评卷报告（缺少 `.modeling-state/eval_report.json`）。"
+                "请先查阅原始资料构造全部题目的标准 `references`，调用 `modeling_grade_answers(references=...)` 完成独立评卷后再标记任务完成。"
+            )
+        try:
+            er_data = json.loads(er_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return f"CONTRACT_VALIDATION_FAILED：`.modeling-state/eval_report.json` 无法解析：{exc}，请重新调用 `modeling_grade_answers`。"
+        errs = contracts.validate_eval_report_artifact(er_data)
+        if errs:
+            return "CONTRACT_VALIDATION_FAILED：" + "；".join(errs)
+        return None
+
+    return None
 
 
 class ModelingStudioGuardRail(DeepAgentRail):
@@ -805,8 +1079,10 @@ class ModelingStudioGuardRail(DeepAgentRail):
                     "工作区原稿目录（resource/）与已发布快照（releases/）为只读保护区域，禁止覆盖。"
                 )
         else:
+            contract_cue = contracts.SPECIALIST_CONTRACT_REMINDERS.get(member, "")
+            cue_line = f"\n{contract_cue}" if contract_cue else ""
             txt = (
-                f"[ModelingStudioGuard | {facts.get('summary_text', '')}]\n"
+                f"[ModelingStudioGuard | {facts.get('summary_text', '')}]{cue_line}\n"
                 "工作区原稿目录（resource/）与已发布快照（releases/）为只读保护区域，禁止覆盖。"
             )
         builder.remove_section("modeling_workspace_facts")
@@ -935,18 +1211,190 @@ class ModelingStudioGuardRail(DeepAgentRail):
                             "再完成盲测验收后发布。",
                         )
                         return
-                    if (
-                        not facts.get("published")
-                        and {"model_consumer", "result_verifier"}.issubset(set(teammates))
-                        and not (ws / ".modeling-state" / "eval_report.json").is_file()
-                    ):
-                        self._deny(
-                            ctx,
-                            "TEAM_ORCHESTRATION_REQUIRED：首次发布前尚未完成专家团独立盲测验收（缺少 `.modeling-state/eval_report.json`）。"
-                            "请先调用 `create_task` 派发 `model_consumer` 执行盲测问答（`modeling_batch_answer_cases`），"
-                            "并建下游依赖任务派发 `result_verifier` 查原文传入标准 `references` 调用 `modeling_grade_answers` 独立评卷，完成后再发布。",
-                        )
+                    if not facts.get("published") and {"model_consumer", "result_verifier"}.issubset(set(teammates)):
+                        er_path = ws / ".modeling-state" / "eval_report.json"
+                        if not er_path.is_file():
+                            self._deny(
+                                ctx,
+                                "TEAM_ORCHESTRATION_REQUIRED：首次发布前尚未完成专家团独立盲测验收（缺少 `.modeling-state/eval_report.json`）。"
+                                "请先调用 `create_task` 派发 `model_consumer` 执行盲测问答（`modeling_batch_answer_cases`），"
+                                "并建下游依赖任务派发 `result_verifier` 查原文传入标准 `references` 调用 `modeling_grade_answers` 独立评卷，完成后再发布。",
+                            )
+                            return
+                        er_data = _load_json_dict(er_path)
+                        er_errs = contracts.validate_eval_report_artifact(er_data)
+                        if er_errs:
+                            self._deny(
+                                ctx,
+                                "CONTRACT_VALIDATION_FAILED：盲测评卷报告未达标，禁止发布——" + "；".join(er_errs),
+                            )
+                            return
+
+        # 3.5. Inter-expert I/O contract validation (write-time, MCP-time, and task-completion gate)
+        ws_contract = self._resolve_workspace(ctx)
+
+        # 3.5a. Write-time JSON contract validation (blocks malformed handoff JSON before it lands)
+        if base in ("write_file", "write"):
+            raw_target = str(
+                parsed_args.get("rel_path")
+                or parsed_args.get("file_path")
+                or parsed_args.get("path")
+                or ""
+            ).strip()
+            raw_content = parsed_args.get("content")
+            if raw_content is None:
+                raw_content = parsed_args.get("text")
+            kind = contracts.detect_handoff_contract_kind(raw_target, member=member)
+            if kind and isinstance(raw_content, str) and raw_content.strip():
+                try:
+                    payload = json.loads(raw_content)
+                except Exception as exc:
+                    if ws_contract is not None:
+                        record_blocked_write(ws_contract, f"contract_write_rejected:{kind}", raw_target, "invalid_json")
+                    self._deny(
+                        ctx,
+                        contracts.format_contract_rejection(
+                            kind, [f"JSON 语法解析失败：{exc}"], file_hint=raw_target
+                        ),
+                    )
+                    return
+                errs = _validate_contract_json_payload(kind, payload, ws=ws_contract)
+                if errs:
+                    if ws_contract is not None:
+                        record_blocked_write(ws_contract, f"contract_write_rejected:{kind}", raw_target, errs[0])
+                    self._deny(
+                        ctx,
+                        contracts.format_contract_rejection(kind, errs, file_hint=raw_target),
+                    )
+                    return
+
+        # 3.5b. MCP contract validation for critical cross-stage tools
+        if base == "modeling_submit_blueprint":
+            bp_file = str(parsed_args.get("blueprint_file") or "").strip()
+            bp_payload: Any = None
+            bp_hint = bp_file
+            if bp_file:
+                p_bp = Path(bp_file)
+                if not p_bp.is_file() and ws_contract is not None:
+                    alt = (ws_contract / bp_file).resolve()
+                    if alt.is_file():
+                        p_bp = alt
+                if not p_bp.is_file():
+                    self._deny(
+                        ctx,
+                        contracts.format_contract_rejection(
+                            "blueprint", [f"指定的蓝图文件不存在：{bp_file}"], file_hint=bp_file
+                        ),
+                    )
+                    return
+                try:
+                    bp_payload = json.loads(p_bp.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    self._deny(
+                        ctx,
+                        contracts.format_contract_rejection(
+                            "blueprint", [f"蓝图文件 JSON 语法解析失败：{exc}"], file_hint=bp_file
+                        ),
+                    )
+                    return
+            else:
+                bp_payload = {
+                    "model_name": parsed_args.get("model_name") or "",
+                    "boundary_text": parsed_args.get("boundary_text") or "",
+                    "objects": _coerce_json_arg(parsed_args.get("objects")),
+                    "operations": _coerce_json_arg(parsed_args.get("operations")) or [],
+                    "rules": _coerce_json_arg(parsed_args.get("rules")) or [],
+                    "metrics": _coerce_json_arg(parsed_args.get("metrics")) or [],
+                }
+            bp_errs = _validate_contract_json_payload("blueprint", bp_payload, ws=ws_contract)
+            if bp_errs:
+                if ws_contract is not None:
+                    record_blocked_write(ws_contract, "contract_mcp_rejected:blueprint", bp_hint or "<inline>", bp_errs[0])
+                self._deny(
+                    ctx,
+                    contracts.format_contract_rejection("blueprint", bp_errs, file_hint=bp_hint),
+                )
+                return
+
+        if base == "modeling_batch_answer_cases":
+            cases_arg = _coerce_json_arg(parsed_args.get("cases"))
+            cases_file = str(parsed_args.get("cases_file") or "").strip()
+            if cases_arg is None and cases_file:
+                p_cf = Path(cases_file)
+                if p_cf.is_file():
+                    try:
+                        loaded = json.loads(p_cf.read_text(encoding="utf-8"))
+                        cases_arg = loaded.get("cases") if isinstance(loaded, dict) else loaded
+                    except Exception as exc:
+                        self._deny(ctx, f"CONTRACT_VALIDATION_FAILED：测试题文件 JSON 解析失败：{exc}")
                         return
+                else:
+                    self._deny(ctx, f"CONTRACT_VALIDATION_FAILED：指定的测试题文件不存在：{cases_file}")
+                    return
+            c_errs = contracts.validate_eval_cases_payload(cases_arg)
+            if c_errs:
+                self._deny(ctx, "CONTRACT_VALIDATION_FAILED：盲测测试题参数格式不合契约——" + "；".join(c_errs))
+                return
+
+        if base == "modeling_grade_answers" and ws_contract is not None:
+            ans_payload = _load_json_dict(ws_contract / ".modeling-state" / "eval_answers.json")
+            answers_list = list(ans_payload.get("answers") or []) if ans_payload else []
+            needs_external_refs = any(
+                isinstance(a, dict)
+                and not (isinstance(a.get("reference"), str) and a.get("reference").strip())
+                and not (isinstance(a.get("expected"), dict) and a.get("expected"))
+                for a in answers_list
+            )
+            refs_arg = _coerce_json_arg(parsed_args.get("references"))
+            refs_file = str(parsed_args.get("references_file") or "").strip()
+            if refs_arg is None and refs_file:
+                p_rf = Path(refs_file)
+                if not p_rf.is_file():
+                    self._deny(
+                        ctx,
+                        contracts.format_contract_rejection(
+                            "eval_references", [f"指定的参考答案文件不存在：{refs_file}"], file_hint=refs_file
+                        ),
+                    )
+                    return
+                try:
+                    refs_arg = json.loads(p_rf.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    self._deny(
+                        ctx,
+                        contracts.format_contract_rejection(
+                            "eval_references", [f"参考答案文件 JSON 解析失败：{exc}"], file_hint=refs_file
+                        ),
+                    )
+                    return
+            if needs_external_refs or refs_arg is not None:
+                r_errs = contracts.validate_eval_references_payload(refs_arg, answers=answers_list or None)
+                if r_errs:
+                    record_blocked_write(ws_contract, "contract_mcp_rejected:eval_references", refs_file or "<inline>", r_errs[0])
+                    self._deny(
+                        ctx,
+                        contracts.format_contract_rejection("eval_references", r_errs, file_hint=refs_file),
+                    )
+                    return
+
+        # 3.5c. Specialist task-completion gate (validates disk handoff & state before allowing task completion)
+        is_completing_task = (
+            (base == "claim_task" and str(parsed_args.get("status") or "").strip().lower() == "completed")
+            or base in ("member_complete_task", "complete_task", "finish_task")
+        )
+        if is_completing_task and member in contracts.SPECIALIST_CONTRACT_REMINDERS and ws_contract is not None:
+            summary_txt = str(parsed_args.get("summary") or parsed_args.get("note") or "")
+            comp_err = _validate_specialist_completion(
+                member,
+                sid=sid,
+                ws=ws_contract,
+                agent=agent,
+                summary_text=summary_txt,
+            )
+            if comp_err:
+                record_blocked_write(ws_contract, f"contract_complete_rejected:{member}", base, comp_err[:200])
+                self._deny(ctx, comp_err)
+                return
 
         # 4. Eternal workspace boundary & protected-tree write guard
         if base in _WRITE_BASE_TOOLS:

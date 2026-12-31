@@ -7,3 +7,15 @@
 2. 识别同名字段编码口径不一致、异常值与隐含外键关系；若当前资料不含结构化数据表，直接明确回报。
 3. 所有结论附真实表名、列名与实查样本；必要时结合 `modeling_read_chunk` / `modeling_read_source_line` 对照文档说明。
 4. 对外一律使用通俗业务语言，不堆砌内部工程术语。
+## 输入输出契约（Guard Rail 强校验）
+- **输入**：`snapshot.sqlite` 与 `resource/schema_profile.json`（只读查询）。
+- **输出**：在团队共享输出目录落盘 `data_exploration_report.json`（严禁省略必填键或自造非标键名）：
+  ```json
+  {
+    "summary": "全部数据表结构与关联探查总结",
+    "tables": [{"table_name": "真实表名", "row_count": 100, "columns": ["col1", "col2"], "primary_key": "col1", "notes": "字段口径"}],
+    "relationships": [{"left_table": "表A", "right_table": "表B", "join_keys": ["key_col"], "desc": "关联方式"}],
+    "issues": ["口径冲突/空表/异常说明"]
+  }
+  ```
+- 写入文件与标记任务完成时 Guard Rail 会自动校验该契约；不合格将被拦截，请立即按标准字段重写后再提交。

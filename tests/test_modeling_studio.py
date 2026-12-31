@@ -632,7 +632,7 @@ def test_guard_rail_isolates_model_consumer_strictly(
         "send_message",
     ):
         ctx = SimpleNamespace(
-            inputs={"tool_name": allowed_tool, "tool_args": {}},
+            inputs={"tool_name": allowed_tool, "tool_args": {"cases": [{"id": "q1", "question": "测试问题"}]} if "batch_answer_cases" in allowed_tool else {}},
             extra={},
             session=SimpleNamespace(session_id=sid),
             agent=SimpleNamespace(name="model_consumer"),
@@ -2423,7 +2423,7 @@ def test_guard_rail_enforces_leader_delegation_and_phase_orchestration(
     ctx_bp2 = SimpleNamespace(
         agent=leader,
         session=SimpleNamespace(session_id=sid),
-        inputs={"tool_name": "modeling-admin__modeling_submit_blueprint", "tool_args": {}},
+        inputs={"tool_name": "modeling-admin__modeling_submit_blueprint", "tool_args": {"model_name": "贸易融资模型", "boundary_text": "测试", "objects": [{"name": "客户表", "summary": "客户信息", "data_source": "customers"}], "operations": [{"name": "授信审批", "summary": "审批动作"}], "rules": [{"name": "准入规则", "summary": "评级准入要求"}], "metrics": [{"name": "授信额度", "summary": "额度统计"}]}},
         extra={},
     )
     asyncio.run(rail.before_tool_call(ctx_bp2))
@@ -2481,7 +2481,7 @@ def test_guard_rail_enforces_leader_delegation_and_phase_orchestration(
     assert "eval_report.json" in ctx_pub_no_eval.inputs["tool_result"]["error"]
 
     (ws / ".modeling-state" / "eval_report.json").write_text(
-        json.dumps({"ok": True, "summary": {"strict_pass_rate": 1.0}}),
+        json.dumps({"ok": True, "total": 1, "ungraded": 0, "cases": [{"id": "q1", "verdict": "pass"}], "summary": {"strict_pass_rate": 1.0}}),
         encoding="utf-8",
     )
     ctx_pub_ok = SimpleNamespace(
@@ -2547,3 +2547,173 @@ def test_blueprint_normalization_accepts_llm_field_aliases(
     assert bp["rules"][0]["name"] == "财智账户卡卡号不能重复"
     assert len(bp["operations"]) == 1 and bp["operations"][0]["name"] == "开卡申请"
     assert len(bp["metrics"]) == 1 and bp["metrics"][0]["name"] == "自选账号数量"
+
+
+def test_guard_rail_enforces_all_seven_expert_io_contracts_and_regeneration(
+    isolated_data_dir: Path, tmp_path: Path
+) -> None:
+    """Guard Rail validates every specialist I/O contract at write-time, MCP-time, and task-completion, blocking non-conforming outputs until regenerated."""
+    del isolated_data_dir
+    import asyncio
+    from types import SimpleNamespace
+    from jiuwenswarm.extensions.modeling_studio.backend import contracts
+
+    GuardRail = _load_guard_rail_class()
+    sid = "sess-contracts-7experts"
+    csv_p = tmp_path / "CUST_ORDERS.csv"
+    csv_p.write_text("order_id,amount\nO1,500\n", encoding="utf-8")
+    doc_p = tmp_path / "policy.md"
+    doc_p.write_text("# 规则手册\n单笔订单限额1000元。\n", encoding="utf-8")
+    assert engine.prepare_session_sources(sid, file_paths=[str(csv_p), str(doc_p)], classify=False)["ok"] is True
+    ws = engine.get_session_workspace(sid)
+    tw_dir = tmp_path / ".agent_teams" / f"jiuwen_team_{sid}" / "team-workspace"
+    out_dir = tw_dir / "artifacts" / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    def _mk_agent(member_id: str) -> Any:
+        return SimpleNamespace(
+            card=SimpleNamespace(id=f"jiuwen_team_{sid}_{member_id}", name=member_id),
+            _agent_config=SimpleNamespace(
+                agent_group_name="modeling_team",
+                workspace=SimpleNamespace(root_path=str(tw_dir)),
+            ),
+            ability_manager=None,
+            _rails=[],
+        )
+
+    def _run_tool(agent: Any, tool_name: str, tool_args: dict[str, Any]) -> Any:
+        rail = GuardRail()
+        rail.init(agent)
+        ctx = SimpleNamespace(
+            agent=agent,
+            session=SimpleNamespace(session_id=sid),
+            inputs={"tool_name": tool_name, "tool_args": dict(tool_args)},
+            extra={},
+        )
+        asyncio.run(rail.before_tool_call(ctx))
+        return ctx
+
+    # 1. data_explorer: malformed write rejected; missing file on complete rejected; valid write & complete passes
+    de = _mk_agent("data_explorer")
+    de_file = str(out_dir / "data_exploration_report.json")
+    ctx = _run_tool(de, "write_file", {"file_path": de_file, "content": json.dumps({"summary": "ok", "tables": [{"name": "CUST_ORDERS"}]})})
+    assert ctx.extra.get("_skip_tool") is True and "CONTRACT_VALIDATION_FAILED" in ctx.inputs["tool_result"]["error"]
+    assert "table_name" in ctx.inputs["tool_result"]["error"]
+    ctx_comp_bad = _run_tool(de, "claim_task", {"task_id": "t1", "status": "completed", "summary": "done"})
+    assert ctx_comp_bad.extra.get("_skip_tool") is True and "data_exploration_report.json" in ctx_comp_bad.inputs["tool_result"]["error"]
+    good_de = {
+        "summary": "探查完成1张表",
+        "tables": [{"table_name": "CUST_ORDERS", "row_count": 1, "columns": ["order_id", "amount"]}],
+        "relationships": [],
+        "issues": [],
+    }
+    assert _run_tool(de, "write_file", {"file_path": de_file, "content": json.dumps(good_de, ensure_ascii=False)}).extra.get("_skip_tool") is not True
+    Path(de_file).write_text(json.dumps(good_de, ensure_ascii=False), encoding="utf-8")
+    assert _run_tool(de, "claim_task", {"task_id": "t1", "status": "completed", "summary": de_file}).extra.get("_skip_tool") is not True
+
+    # 2. spec_reader: non-standard rule keys rejected; regenerated standard format passes
+    sr = _mk_agent("spec_reader")
+    sr_file = str(out_dir / "spec_reading_report.json")
+    bad_sr = {"summary": "ok", "documents": ["policy.md"], "rules": [{"rule_id": "R1", "rule_desc": "限额1000"}], "ambiguities": []}
+    ctx = _run_tool(sr, "write_file", {"file_path": sr_file, "content": json.dumps(bad_sr, ensure_ascii=False)})
+    assert ctx.extra.get("_skip_tool") is True and "CONTRACT_VALIDATION_FAILED" in ctx.inputs["tool_result"]["error"]
+    good_sr = {"summary": "研读完成", "documents": ["policy.md"], "rules": [{"name": "订单限额规则", "summary": "单笔限额1000元", "source_lines": ["L2"]}], "ambiguities": []}
+    assert _run_tool(sr, "write_file", {"file_path": sr_file, "content": json.dumps(good_sr, ensure_ascii=False)}).extra.get("_skip_tool") is not True
+    Path(sr_file).write_text(json.dumps(good_sr, ensure_ascii=False), encoding="utf-8")
+    assert _run_tool(sr, "claim_task", {"task_id": "t2", "status": "completed", "summary": sr_file}).extra.get("_skip_tool") is not True
+
+    # 3. model_architect (Stage 1): object_name/source_table rejected at write AND at complete AND on leader submit; canonical blueprint passes
+    ma = _mk_agent("model_architect")
+    bp_file = str(out_dir / "blueprint.json")
+    bad_bp = {
+        "model_name": "订单模型",
+        "boundary_text": "订单范围",
+        "objects": [{"object_name": "订单表", "source_table": "CUST_ORDERS", "description": "核心表"}],
+        "operations": [],
+        "rules": [{"rule_id": "R1", "description": "限额1000元"}],
+        "metrics": [],
+    }
+    ctx = _run_tool(ma, "write_file", {"file_path": bp_file, "content": json.dumps(bad_bp, ensure_ascii=False)})
+    assert ctx.extra.get("_skip_tool") is True and "object_name" in ctx.inputs["tool_result"]["error"]
+    # Even if written via bash, task completion rejects it and forces regeneration!
+    Path(bp_file).write_text(json.dumps(bad_bp, ensure_ascii=False), encoding="utf-8")
+    ctx_ma_bad = _run_tool(ma, "claim_task", {"task_id": "t3", "status": "completed", "summary": bp_file})
+    assert ctx_ma_bad.extra.get("_skip_tool") is True and "CONTRACT_VALIDATION_FAILED" in ctx_ma_bad.inputs["tool_result"]["error"]
+    # Leader also blocked from submitting malformed blueprint_file
+    leader = _mk_agent("team-leader")
+    ctx_sub_bad = _run_tool(leader, "mcp_modeling-admin_modeling_submit_blueprint", {"blueprint_file": bp_file})
+    assert ctx_sub_bad.extra.get("_skip_tool") is True and "CONTRACT_VALIDATION_FAILED" in ctx_sub_bad.inputs["tool_result"]["error"]
+    # Regenerate valid blueprint
+    good_bp = {
+        "model_name": "订单模型",
+        "boundary_text": "订单业务范围",
+        "objects": [{"name": "订单表", "summary": "核心订单物理表", "data_source": "CUST_ORDERS"}],
+        "operations": [{"name": "订单审批", "summary": "校验限额"}],
+        "rules": [{"name": "单笔订单限额规则", "summary": "单笔订单限额1000元"}],
+        "metrics": [{"name": "订单总额", "summary": "订单金额汇总"}],
+    }
+    assert _run_tool(ma, "write_file", {"file_path": bp_file, "content": json.dumps(good_bp, ensure_ascii=False)}).extra.get("_skip_tool") is not True
+    Path(bp_file).write_text(json.dumps(good_bp, ensure_ascii=False), encoding="utf-8")
+    assert _run_tool(ma, "claim_task", {"task_id": "t3", "status": "completed", "summary": bp_file}).extra.get("_skip_tool") is not True
+    assert _run_tool(leader, "mcp_modeling-admin_modeling_submit_blueprint", {"blueprint_file": bp_file}).extra.get("_skip_tool") is not True
+
+    # Submit + confirm blueprint -> enter Stage 2
+    assert engine.submit_blueprint_proposal(sid, good_bp)["ok"] is True
+    assert engine.confirm_and_freeze_blueprint(sid)["ok"] is True
+
+    # Stage 2 model_architect blocked from completing when artifact_count == 0
+    ctx_ma2 = _run_tool(ma, "claim_task", {"task_id": "t4", "status": "completed", "summary": "done"})
+    assert ctx_ma2.extra.get("_skip_tool") is True and "artifact_count == 0" in ctx_ma2.inputs["tool_result"]["error"]
+
+    # 4. compute_engineer: blocked if neither compute unit nor valid compute_report.json; passes with not_applicable report
+    ce = _mk_agent("compute_engineer")
+    assert _run_tool(ce, "claim_task", {"task_id": "t5", "status": "completed", "summary": "done"}).extra.get("_skip_tool") is True
+    cr_file = str(out_dir / "compute_report.json")
+    good_cr = {"status": "not_applicable", "summary": "无复杂定量公式", "reason": "仅简单阈值规则"}
+    assert _run_tool(ce, "write_file", {"file_path": cr_file, "content": json.dumps(good_cr, ensure_ascii=False)}).extra.get("_skip_tool") is not True
+    Path(cr_file).write_text(json.dumps(good_cr, ensure_ascii=False), encoding="utf-8")
+    assert _run_tool(ce, "claim_task", {"task_id": "t5", "status": "completed", "summary": cr_file}).extra.get("_skip_tool") is not True
+
+    # 5. review_auditor: blocked without verify_report; blocked if claiming pass when verify_report failed; passes when consistent
+    ra = _mk_agent("review_auditor")
+    assert _run_tool(ra, "claim_task", {"task_id": "t6", "status": "completed", "summary": "done"}).extra.get("_skip_tool") is True
+    (ws / ".modeling-state" / "verify_report.json").write_text(json.dumps({"ok": False, "error_count": 2, "warning_count": 0}), encoding="utf-8")
+    rr_file = str(out_dir / "review_report.json")
+    fake_pass = {"verdict": "pass", "verify_ok": True, "error_count": 0, "warning_count": 0, "summary": "假装通过", "issues": []}
+    ctx_fake = _run_tool(ra, "write_file", {"file_path": rr_file, "content": json.dumps(fake_pass, ensure_ascii=False)})
+    assert ctx_fake.extra.get("_skip_tool") is True and "严禁" in ctx_fake.inputs["tool_result"]["error"]
+    honest_fail = {"verdict": "fail", "verify_ok": False, "error_count": 2, "warning_count": 0, "summary": "发现2处错误", "issues": [{"severity": "error", "detail": "缺行号"}]}
+    assert _run_tool(ra, "write_file", {"file_path": rr_file, "content": json.dumps(honest_fail, ensure_ascii=False)}).extra.get("_skip_tool") is not True
+    Path(rr_file).write_text(json.dumps(honest_fail, ensure_ascii=False), encoding="utf-8")
+    assert _run_tool(ra, "claim_task", {"task_id": "t6", "status": "completed", "summary": rr_file}).extra.get("_skip_tool") is not True
+
+    # 6. model_consumer: malformed batch cases rejected; Stage 2 completion blocked without eval_answers.json; valid eval_answers passes
+    mc = _mk_agent("model_consumer")
+    assert _run_tool(mc, "mcp_modeling-consume_modeling_batch_answer_cases", {"cases": []}).extra.get("_skip_tool") is True
+    assert _run_tool(mc, "claim_task", {"task_id": "t7", "status": "completed", "summary": "done"}).extra.get("_skip_tool") is True
+    (ws / ".modeling-state" / "eval_answers.json").write_text(
+        json.dumps({"answers": [{"id": "q1", "question": "单笔订单限额是多少？", "answer": "1000元"}]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert _run_tool(mc, "claim_task", {"task_id": "t7", "status": "completed", "summary": "已完成1题盲测"}).extra.get("_skip_tool") is not True
+
+    # 7. result_verifier: grading without references rejected; completion blocked if ungraded > 0; valid grading passes
+    rv = _mk_agent("result_verifier")
+    ctx_noref = _run_tool(rv, "mcp_modeling-evidence_modeling_grade_answers", {"suite_name": "盲测"})
+    assert ctx_noref.extra.get("_skip_tool") is True and "CONTRACT_VALIDATION_FAILED" in ctx_noref.inputs["tool_result"]["error"]
+    ctx_withref = _run_tool(
+        rv,
+        "mcp_modeling-evidence_modeling_grade_answers",
+        {"references": [{"id": "q1", "reference": "单笔订单限额1000元"}]},
+    )
+    assert ctx_withref.extra.get("_skip_tool") is not True
+    (ws / ".modeling-state" / "eval_report.json").write_text(
+        json.dumps({"total": 1, "ungraded": 1, "cases": [{"id": "q1", "verdict": "ungraded"}]}),
+        encoding="utf-8",
+    )
+    assert _run_tool(rv, "claim_task", {"task_id": "t8", "status": "completed", "summary": "done"}).extra.get("_skip_tool") is True
+    (ws / ".modeling-state" / "eval_report.json").write_text(
+        json.dumps({"total": 1, "ungraded": 0, "cases": [{"id": "q1", "verdict": "pass", "score": 1.0}]}),
+        encoding="utf-8",
+    )
+    assert _run_tool(rv, "claim_task", {"task_id": "t8", "status": "completed", "summary": "已独立评卷完成"}).extra.get("_skip_tool") is not True
