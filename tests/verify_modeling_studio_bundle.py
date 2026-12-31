@@ -91,15 +91,33 @@ def verify_modeling_studio_bundle(*, allow_unfrozen: bool = False) -> None:
         if getattr(tpl, "tools", None) or getattr(tpl, "rails", None):
             raise RuntimeError(f"Template {name} must be pure declarative (0 Python tools/rails)")
 
-    # Verify 4 mutually exclusive MCP servers expose 27 tools
+    # Verify leader is least-privilege (modeling-admin only) and 4 MCP servers expose 27 distinct tools
+    from openjiuwen.harness.resources.template_card import load_agent_template_card
+
+    for name in expected_agents:
+        card = load_agent_template_card(layout["group_dir"] / "agents" / name / "manifest.json")
+        conns = tuple(card.connectors or ())
+        if name == "leader" and conns != ("modeling-admin",):
+            raise RuntimeError(f"Expected leader connectors == ('modeling-admin',), got: {conns}")
+        if {"modeling-admin", "modeling-consume"}.issubset(set(conns)):
+            raise RuntimeError(f"Template {name} must not mount both modeling-admin and modeling-consume")
+
     spec = importlib.util.spec_from_file_location("modeling_studio_mcp_verify", layout["mcp_dir"] / "server.py")
     assert spec and spec.loader
     mcp_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mcp_mod)
     by_group = mcp_mod.list_all_group_tools()
     all_tools = [t for lst in by_group.values() for t in lst]
-    if len(by_group) != 4 or len(all_tools) != 27 or len(set(all_tools)) != 27:
-        raise RuntimeError(f"Expected 4 mutually exclusive MCP groups with 27 tools, got: {by_group}")
+    shared_admin_consume = set(by_group.get("modeling-admin", [])) & set(by_group.get("modeling-consume", []))
+    if (
+        len(by_group) != 4
+        or len(set(all_tools)) != 27
+        or shared_admin_consume != {"modeling_get_status"}
+        or len(all_tools) != 28
+    ):
+        raise RuntimeError(
+            f"Expected 4 MCP groups with 27 distinct tools (only modeling_get_status shared by admin/consume), got: {by_group}"
+        )
 
     with tempfile.TemporaryDirectory(prefix="workswarm-modeling-verify-") as tmpdir:
         prev_data_dir = os.environ.get("JIUWENSWARM_DATA_DIR")

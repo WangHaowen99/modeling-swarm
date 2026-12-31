@@ -1,7 +1,9 @@
-"""4-group mutually exclusive local FastMCP server for Modeling Studio.
+"""4-group least-privilege local FastMCP server for Modeling Studio.
 
-Groups (27 tools total, zero duplicates across groups):
-- ``modeling-admin``    (7): one-shot idempotent source prep + HITL blueprint/experience/publish
+Groups (27 distinct tools across 4 role-scoped servers; ``modeling_get_status``
+is exposed on both ``modeling-admin`` and ``modeling-consume`` because no expert
+mounts both servers):
+- ``modeling-admin``    (8): leader-only status + one-shot source prep + HITL blueprint/experience/publish
 - ``modeling-author``   (8): sole model-write authority (generate, write, heal, ABox, compute, diff, flywheel)
 - ``modeling-evidence`` (4): read-only source citations + independent verify + independent grading
 - ``modeling-consume``  (8): strict read-only model consumption & snapshot query (never touches raw sources)
@@ -62,9 +64,42 @@ MCP_SERVER_NAMES: dict[str, str] = {
 }
 
 
+async def _get_status_payload(session_id: str = "") -> dict[str, Any]:
+    sid = _sid(session_id)
+    st = await asyncio.to_thread(engine.get_session_state, sid)
+    return {
+        "ok": True,
+        "session_id": sid,
+        "model_name": st.get("model_name"),
+        "target_version": st.get("target_version"),
+        "workspace_dir": st.get("workspace_dir"),
+        "workspace_facts": st.get("workspace_facts"),
+        "analysis": st.get("analysis"),
+        "has_blueprint": bool(st.get("blueprint")),
+        "has_symbol_table": bool(st.get("symbol_table")),
+        "evaluation_summary": (
+            {
+                "ok": (st.get("evaluation") or {}).get("ok"),
+                "headline": (st.get("evaluation") or {}).get("headline"),
+                "failing_files": (st.get("evaluation") or {}).get("failing_files"),
+                "needs_reverify": (st.get("evaluation") or {}).get("needs_reverify", False),
+            }
+            if st.get("evaluation")
+            else None
+        ),
+        "published": st.get("published"),
+    }
+
+
 # =========================================================================
-# Group 1: modeling-admin (7 tools — one-shot prep + governance)
+# Group 1: modeling-admin (8 tools — leader status + one-shot prep + governance)
 # =========================================================================
+
+
+@admin_mcp.tool(name="modeling_get_status")
+async def modeling_admin_get_status(session_id: str = "") -> dict[str, Any]:
+    """获取当前工作区的客观事实（资料/数据表/条目/实例/计算步骤数量、校验与发布状态）。"""
+    return await _get_status_payload(session_id)
 
 
 @admin_mcp.tool(name="modeling_prepare_sources")
@@ -606,30 +641,7 @@ async def modeling_grade_answers(
 @consume_mcp.tool(name="modeling_get_status")
 async def modeling_get_status(session_id: str = "") -> dict[str, Any]:
     """获取当前工作区的客观事实（资料/数据表/条目/实例/计算步骤数量、校验与发布状态）。"""
-    sid = _sid(session_id)
-    st = await asyncio.to_thread(engine.get_session_state, sid)
-    return {
-        "ok": True,
-        "session_id": sid,
-        "model_name": st.get("model_name"),
-        "target_version": st.get("target_version"),
-        "workspace_dir": st.get("workspace_dir"),
-        "workspace_facts": st.get("workspace_facts"),
-        "analysis": st.get("analysis"),
-        "has_blueprint": bool(st.get("blueprint")),
-        "has_symbol_table": bool(st.get("symbol_table")),
-        "evaluation_summary": (
-            {
-                "ok": (st.get("evaluation") or {}).get("ok"),
-                "headline": (st.get("evaluation") or {}).get("headline"),
-                "failing_files": (st.get("evaluation") or {}).get("failing_files"),
-                "needs_reverify": (st.get("evaluation") or {}).get("needs_reverify", False),
-            }
-            if st.get("evaluation")
-            else None
-        ),
-        "published": st.get("published"),
-    }
+    return await _get_status_payload(session_id)
 
 
 @consume_mcp.tool(name="modeling_query_snapshot")

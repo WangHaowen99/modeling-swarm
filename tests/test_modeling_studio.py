@@ -251,7 +251,7 @@ def test_native_five_resource_architecture_and_gateway_contract() -> None:
 
     # 2. Standalone 8 agent templates with exact least-privilege MCP connectors & 0 Python tools/rails
     expected_connectors = {
-        "leader": ("modeling-admin", "modeling-author", "modeling-evidence", "modeling-consume"),
+        "leader": ("modeling-admin",),
         "data_explorer": ("modeling-evidence", "modeling-consume"),
         "spec_reader": ("modeling-evidence", "modeling-consume"),
         "model_architect": ("modeling-author", "modeling-evidence", "modeling-consume"),
@@ -276,18 +276,29 @@ def test_native_five_resource_architecture_and_gateway_contract() -> None:
         assert len(getattr(tpl, "rails", []) or []) == 0, f"{name} must not bundle Python rails"
     assert len(templates["leader"].skills) == 1
 
-    # 3. 4 mutually exclusive FastMCP servers exposing 27 tools
+    # 3. 4 role-scoped FastMCP servers exposing 27 distinct tools (modeling_get_status shared by admin/consume)
     mcp_mod = load_mcp_server_module()
     assert mcp_mod is not None
     by_group = mcp_mod.list_all_group_tools()
     assert {k: len(v) for k, v in by_group.items()} == {
-        "modeling-admin": 7,
+        "modeling-admin": 8,
         "modeling-author": 8,
         "modeling-evidence": 4,
         "modeling-consume": 8,
     }
     flat_tools = [t for lst in by_group.values() for t in lst]
-    assert len(flat_tools) == len(set(flat_tools)) == 27
+    assert len(set(flat_tools)) == 27
+    assert set(by_group["modeling-admin"]) & set(by_group["modeling-consume"]) == {"modeling_get_status"}
+    assert set(by_group["modeling-author"]) & set(by_group["modeling-evidence"]) == set()
+    assert set(by_group["modeling-author"]) & set(by_group["modeling-admin"]) == set()
+    assert set(by_group["modeling-author"]) & set(by_group["modeling-consume"]) == set()
+    assert set(by_group["modeling-evidence"]) & set(by_group["modeling-admin"]) == set()
+    assert set(by_group["modeling-evidence"]) & set(by_group["modeling-consume"]) == set()
+    # No group member manifest mounts both modeling-admin and modeling-consume simultaneously
+    for name in expected_connectors:
+        g_card = load_agent_template_card(group_dir / "agents" / name / "manifest.json")
+        assert tuple(g_card.connectors) == expected_connectors[name], f"group/{name} connectors mismatch: {g_card.connectors}"
+        assert not {"modeling-admin", "modeling-consume"}.issubset(set(g_card.connectors)), f"{name} overlaps admin & consume"
 
     # 4. Global safety rail validates cleanly under WorkSwarm RailManager
     rail_src = (root / "rails" / "modeling_studio_guard" / "rail.py").read_text(encoding="utf-8")
@@ -1627,6 +1638,8 @@ def test_mcp_server_live_streamable_http_and_publish_error_handling(
                 assert "workspace_facts" in str(res)
 
             async with Client(urls["modeling-admin"]) as c_admin:
+                st_admin = await c_admin.call_tool("modeling_get_status", {"session_id": sid})
+                assert sid in str(st_admin) and "workspace_facts" in str(st_admin)
                 res = await c_admin.call_tool(
                     "modeling_publish_version",
                     {"session_id": sid, "action": "publish", "force": False},
@@ -2235,3 +2248,254 @@ def test_guard_rail_turn1_detects_modeling_team_metadata_and_skips_plain_coding_
     ctx_c = SimpleNamespace(agent=leader_c, session=SimpleNamespace(session_id=sid_c), inputs={}, extra={})
     asyncio.run(rail_c.before_model_call(ctx_c))
     assert "modeling_workspace_facts" not in sections_c
+
+
+def test_guard_rail_enforces_leader_delegation_and_phase_orchestration(
+    isolated_data_dir: Path, tmp_path: Path
+) -> None:
+    """With active specialists on roster, leader must orchestrate via create_task instead of doing specialist work."""
+    del isolated_data_dir
+    import importlib.util
+
+    rail_path = _repo_root() / "rails" / "modeling_studio_guard" / "rail.py"
+    spec = importlib.util.spec_from_file_location("modeling_studio_guard_orch_test", rail_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    sid = "web_1a2ca999999_orch01"
+    team_name = f"jiuwen_team_{sid}"
+    sess_dir = engine.get_agent_sessions_dir() / engine.safe_session_dirname(sid)
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    (sess_dir / "metadata.json").write_text(
+        json.dumps({"session_id": sid, "agent_group_name": "modeling_team"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    doc = tmp_path / "policy.md"
+    doc.write_text("# 贸易融资规则\n\n出口订单融资最高比例90%。\n", encoding="utf-8")
+    csv = tmp_path / "customers.csv"
+    csv.write_text("cust_id,rating\nC1,AA-\n", encoding="utf-8")
+    prep = engine.prepare_session_sources(sid, file_paths=[str(doc), str(csv)], classify=False)
+    assert prep["ok"] is True
+    ws = engine.get_session_workspace(sid)
+
+    # Mock live TeamBackend attached via a rail (mirrors openjiuwen TeamToolRail._team_backend)
+    task_counts = {"term": 0, "non_term": 0}
+    roster = [
+        SimpleNamespace(member_name="team-leader", status="busy"),
+        SimpleNamespace(member_name="data_explorer", status="unstarted"),
+        SimpleNamespace(member_name="spec_reader", status="unstarted"),
+        SimpleNamespace(member_name="model_architect", status="unstarted"),
+        SimpleNamespace(member_name="compute_engineer", status="unstarted"),
+        SimpleNamespace(member_name="review_auditor", status="unstarted"),
+        SimpleNamespace(member_name="model_consumer", status="unstarted"),
+        SimpleNamespace(member_name="result_verifier", status="unstarted"),
+    ]
+
+    class _MockMemberDB:
+        async def get_team_members(self, tname: str) -> list[Any]:
+            assert tname == team_name
+            return roster
+
+    class _MockTaskDB:
+        async def count_tasks_terminality(self, tname: str) -> tuple[int, int]:
+            assert tname == team_name
+            return (task_counts["term"], task_counts["non_term"])
+
+    mock_backend = SimpleNamespace(
+        team_name=team_name,
+        member_name="team-leader",
+        db=SimpleNamespace(member=_MockMemberDB(), task=_MockTaskDB()),
+    )
+
+    sections: dict[str, Any] = {}
+
+    class _Builder:
+        def remove_section(self, name: str) -> None:
+            sections.pop(name, None)
+
+        def add_section(self, section: Any) -> None:
+            sections[section.name] = section
+
+    leader = SimpleNamespace(
+        card=SimpleNamespace(id=f"{team_name}_team-leader", name="建模负责人"),
+        system_prompt_builder=_Builder(),
+        _registered_rails=[SimpleNamespace(_team_backend=mock_backend)],
+    )
+    architect = SimpleNamespace(
+        card=SimpleNamespace(id=f"{team_name}_model_architect", name="模型架构师"),
+        system_prompt_builder=_Builder(),
+        _registered_rails=[SimpleNamespace(_team_backend=mock_backend)],
+    )
+    rail = mod.ModelingStudioGuardRail()
+    rail.init(leader)
+
+    # 1. Phase-1 banner when sources prepared and 0 tasks created
+    ctx_mc = SimpleNamespace(agent=leader, session=SimpleNamespace(session_id=sid), inputs={}, extra={})
+    asyncio.run(rail.before_model_call(ctx_mc))
+    banner1 = sections["modeling_workspace_facts"].content["cn"]
+    assert "create_task" in banner1 and "data_explorer" in banner1 and "model_architect" in banner1
+
+    # 2. Leader blocked from calling specialist modeling_* tools directly
+    for tool_name, expected_role in (
+        ("modeling-author__modeling_batch_generate_artifacts", "model_architect"),
+        ("modeling-evidence__modeling_run_verify", "review_auditor"),
+        ("modeling-consume__modeling_query_snapshot", "data_explorer"),
+        ("modeling-consume__modeling_ask_consumer", "model_consumer"),
+    ):
+        ctx = SimpleNamespace(
+            agent=leader,
+            session=SimpleNamespace(session_id=sid),
+            inputs={"tool_name": tool_name, "tool_args": {}},
+            extra={},
+        )
+        asyncio.run(rail.before_tool_call(ctx))
+        assert ctx.extra.get("_skip_tool") is True
+        assert "LEADER_DELEGATION_REQUIRED" in ctx.inputs["tool_result"]["error"]
+        assert expected_role in ctx.inputs["tool_result"]["error"]
+
+    # 3. Leader allowed to call admin tools like modeling_get_status
+    ctx_status = SimpleNamespace(
+        agent=leader,
+        session=SimpleNamespace(session_id=sid),
+        inputs={"tool_name": "modeling-admin__modeling_get_status", "tool_args": {}},
+        extra={},
+    )
+    asyncio.run(rail.before_tool_call(ctx_status))
+    assert not ctx_status.extra.get("_skip_tool")
+
+    # 4. Leader blocked from writing directly into modeling workspace, allowed in team-workspace handoff dir
+    ctx_w_ws = SimpleNamespace(
+        agent=leader,
+        session=SimpleNamespace(session_id=sid),
+        inputs={"tool_name": "write_file", "tool_args": {"file_path": str(ws / "ontology" / "object" / "x.md")}},
+        extra={},
+    )
+    asyncio.run(rail.before_tool_call(ctx_w_ws))
+    assert ctx_w_ws.extra.get("_skip_tool") is True
+    assert "LEADER_DELEGATION_REQUIRED" in ctx_w_ws.inputs["tool_result"]["error"]
+
+    team_handoff = ws.parents[3] / ".agent_teams" / team_name / "team-workspace" / "artifacts" / "note.md"
+    ctx_w_team = SimpleNamespace(
+        agent=leader,
+        session=SimpleNamespace(session_id=sid),
+        inputs={"tool_name": "write_file", "tool_args": {"file_path": str(team_handoff)}},
+        extra={},
+    )
+    asyncio.run(rail.before_tool_call(ctx_w_team))
+    assert not ctx_w_team.extra.get("_skip_tool")
+
+    # 5. Architect is NOT blocked from calling specialist authoring tools
+    ctx_arch = SimpleNamespace(
+        agent=architect,
+        session=SimpleNamespace(session_id=sid),
+        inputs={"tool_name": "modeling-author__modeling_batch_generate_artifacts", "tool_args": {}},
+        extra={},
+    )
+    asyncio.run(rail.before_tool_call(ctx_arch))
+    assert not ctx_arch.extra.get("_skip_tool")
+
+    # 6. Phase-1 submit_blueprint gate: blocked when 0 tasks or 0 completed tasks, allowed once a task completes
+    ctx_bp0 = SimpleNamespace(
+        agent=leader,
+        session=SimpleNamespace(session_id=sid),
+        inputs={"tool_name": "modeling-admin__modeling_submit_blueprint", "tool_args": {}},
+        extra={},
+    )
+    asyncio.run(rail.before_tool_call(ctx_bp0))
+    assert ctx_bp0.extra.get("_skip_tool") is True
+    assert "TEAM_ORCHESTRATION_REQUIRED" in ctx_bp0.inputs["tool_result"]["error"]
+
+    task_counts["non_term"] = 2
+    ctx_bp1 = SimpleNamespace(
+        agent=leader,
+        session=SimpleNamespace(session_id=sid),
+        inputs={"tool_name": "modeling-admin__modeling_submit_blueprint", "tool_args": {}},
+        extra={},
+    )
+    asyncio.run(rail.before_tool_call(ctx_bp1))
+    assert ctx_bp1.extra.get("_skip_tool") is True
+    assert "TEAM_ORCHESTRATION_REQUIRED" in ctx_bp1.inputs["tool_result"]["error"]
+
+    task_counts["term"] = 3
+    task_counts["non_term"] = 0
+    ctx_bp2 = SimpleNamespace(
+        agent=leader,
+        session=SimpleNamespace(session_id=sid),
+        inputs={"tool_name": "modeling-admin__modeling_submit_blueprint", "tool_args": {}},
+        extra={},
+    )
+    asyncio.run(rail.before_tool_call(ctx_bp2))
+    assert not ctx_bp2.extra.get("_skip_tool")
+
+    # 7. After blueprint confirmed, before_model_call injects Phase-2 full DAG prompt
+    bp = engine.submit_blueprint_proposal(
+        sid,
+        {
+            "model_name": "贸易融资模型",
+            "boundary_text": "测试",
+            "objects": [{"name": "客户表", "data_source": "customers"}],
+        },
+    )
+    assert bp["ok"] is True
+    conf = engine.confirm_and_freeze_blueprint(sid)
+    assert conf["ok"] is True
+    asyncio.run(rail.before_model_call(ctx_mc))
+    banner2 = sections["modeling_workspace_facts"].content["cn"]
+    assert "compute_engineer" in banner2 and "review_auditor" in banner2 and "result_verifier" in banner2
+
+    # 8. Publish gate: blocked before verify passes, blocked before blind eval_report.json, allowed once both done
+    w_res = engine.write_modeling_artifact(
+        sid,
+        "ontology/object/客户表.md",
+        "# 对象描述\n客户信息。\n\n# 数据来源\ncustomers\n\n# 对象属性清单\n"
+        "| 中文名 | 英文名称 | 类型 | 必填 | 唯一 | 示例 | 规则 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- |\n"
+        "| 客户编号 | cust_id | 字符串 | 是 | 是 | C1 | 主键 |\n"
+        "| 评级 | rating | 字符串 | 是 | 否 | AA- | 等级 |\n",
+    )
+    assert w_res["ok"] is True
+
+    ctx_pub_unverified = SimpleNamespace(
+        agent=leader,
+        session=SimpleNamespace(session_id=sid),
+        inputs={"tool_name": "modeling-admin__modeling_publish_version", "tool_args": {}},
+        extra={},
+    )
+    asyncio.run(rail.before_tool_call(ctx_pub_unverified))
+    assert ctx_pub_unverified.extra.get("_skip_tool") is True
+    assert "review_auditor" in ctx_pub_unverified.inputs["tool_result"]["error"]
+
+    ver = engine.run_stage_verify(sid)
+    assert ver["ok"] is True and ver["error_count"] == 0
+
+    ctx_pub_no_eval = SimpleNamespace(
+        agent=leader,
+        session=SimpleNamespace(session_id=sid),
+        inputs={"tool_name": "modeling-admin__modeling_publish_version", "tool_args": {}},
+        extra={},
+    )
+    asyncio.run(rail.before_tool_call(ctx_pub_no_eval))
+    assert ctx_pub_no_eval.extra.get("_skip_tool") is True
+    assert "eval_report.json" in ctx_pub_no_eval.inputs["tool_result"]["error"]
+
+    (ws / ".modeling-state" / "eval_report.json").write_text(
+        json.dumps({"ok": True, "summary": {"strict_pass_rate": 1.0}}),
+        encoding="utf-8",
+    )
+    ctx_pub_ok = SimpleNamespace(
+        agent=leader,
+        session=SimpleNamespace(session_id=sid),
+        inputs={"tool_name": "modeling-admin__modeling_publish_version", "tool_args": {}},
+        extra={},
+    )
+    asyncio.run(rail.before_tool_call(ctx_pub_ok))
+    assert not ctx_pub_ok.extra.get("_skip_tool")
+
+    # 9. After publish, Phase-3 banner instructs delegating queries to model_consumer
+    pub = engine.publish_or_discard_model(sid, "publish")
+    assert pub["workspace_facts"]["published"] is True
+    asyncio.run(rail.before_model_call(ctx_mc))
+    banner3 = sections["modeling_workspace_facts"].content["cn"]
+    assert "model_consumer" in banner3 and "create_task" in banner3

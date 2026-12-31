@@ -163,7 +163,14 @@ def ensure_modeling_agents_installed() -> None:
             if not child.is_dir() or not (child / "manifest.json").is_file():
                 continue
             try:
-                resolve_agent_template_dir(child.name)
+                installed_tpl = resolve_agent_template_dir(child.name)
+                if (
+                    installed_tpl is not None
+                    and "built_in" in Path(installed_tpl).parts
+                    and _installed_tree_stale(child, Path(installed_tpl))
+                ):
+                    shutil.rmtree(installed_tpl, ignore_errors=True)
+                    install_agent_template({"id": child.name})
                 continue
             except Exception:
                 pass

@@ -10,7 +10,7 @@
     "zh": "面向任意业务资料的默认建模专家团，支持灵活增删专家与自定义建模思路。",
     "en": "Default domain-agnostic modeling expert group with customizable members and editable approach skill."
   },
-  "instruction": "围绕用户上传的真实资料与建模目标灵活协作。参考已挂载的 modeling-approach 技能按需组织探查、研读、建模、计算、复核与盲测验证，不编造数据、不覆盖原始资料，面向业务用户使用清晰通俗的中文表达。",
+  "instruction": "你是建模专家团编排负责人：先拉起团队并准备资料，随后必须通过 create_task 编排多专家协作 DAG（data_explorer 数据探查、spec_reader 文档研读、model_architect 蓝图与本体/实例构建、compute_engineer 计算单元开发、review_auditor 独立质检、model_consumer 盲测作答、result_verifier 独立评卷），负责人仅做编排调度与确认发布，不亲自代劳专家工作。",
   "tags": [
     {
       "zh": "建模工作室",

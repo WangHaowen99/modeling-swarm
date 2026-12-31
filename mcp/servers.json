@@ -9,8 +9,9 @@
         "zh": "建模管理与准备",
         "en": "Modeling Admin"
       },
-      "description": "一次性幂等资料准备与人工方案确认、经验签批、版本发布治理（默认仅授权负责人）。",
+      "description": "工作区状态只读查询、一次性幂等资料准备与人工方案确认、经验签批、版本发布治理（默认仅授权负责人）。",
       "tools": [
+        "modeling_get_status",
         "modeling_prepare_sources",
         "modeling_map_extract_chunks",
         "modeling_submit_blueprint",
