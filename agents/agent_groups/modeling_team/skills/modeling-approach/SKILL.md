@@ -34,3 +34,12 @@ description: 面向任意业务资料的多专家协作知识与计算建模方�
 
 - **对外业务表达**：面向业务用户使用清晰通俗的中文，避免堆砌内部工程术语与内部编号；需要引用出处时附文档名与原文行号。
 - **不编造、不越界**：绝不篡改原始上传资料（`resource/`）或已发布快照（`releases/`），绝不在模型中硬编码测试题答案。
+## 专家输入输出契约（Guard Rail 自动校验）
+各专家跨阶段交接必须严格遵守统一 JSON 契约，Guard Rail 在写入文件、调用关键 MCP 工具及标记任务完成时会自动校验，不合规则直接拦截并要求重新生成：
+- `data_explorer` → `data_exploration_report.json`（`summary`、`tables[{table_name, row_count, columns}]`、`relationships`、`issues`）
+- `spec_reader` → `spec_reading_report.json`（`summary`、`documents`、`rules[{name, summary, source_lines}]`、`ambiguities`）
+- `model_architect` → 阶段一 `blueprint.json`（`model_name`、`boundary_text`、`objects/operations/rules/metrics` 统一用 `name`/`summary`/`data_source`）；阶段二 `ontology/` 文档（`artifact_count > 0`）+ ABox 实例
+- `compute_engineer` → `.modeling-state/compute_unit_*.json` 或 `compute_report.json`（`status: completed|not_applicable`）
+- `review_auditor` → 执行 `modeling_run_verify` + 落盘与实测结果一致的 `review_report.json`（`verdict`、`verify_ok`、`error_count`、`warning_count`、`issues`、`summary`）
+- `model_consumer` → 阶段二 `modeling_batch_answer_cases` 落盘有效 `.modeling-state/eval_answers.json`；阶段三问答在任务摘要中给出完整解答
+- `result_verifier` → 查原文传完整 `references` 调用 `modeling_grade_answers` 使 `.modeling-state/eval_report.json` 零 `ungraded`
