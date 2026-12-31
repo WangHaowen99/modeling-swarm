@@ -1456,6 +1456,36 @@ def _is_meta_analysis_item(name: str) -> bool:
     return bool(_META_ANALYSIS_NAME_RE.search(text) or _META_COUNT_NAME_RE.search(text))
 
 
+def _extract_blueprint_item_raw_name(item: dict[str, Any], *, kind: str) -> str:
+    """Resolve item name across common LLM schema aliases (name, object_name, title, description...)."""
+    for key in (
+        "name",
+        f"{kind}_name",
+        "title",
+        f"{kind}_title",
+        "label",
+        "display_name",
+        "entity_name",
+    ):
+        val = str(item.get(key) or "").strip()
+        if val:
+            return val
+    # Fallback for rules/metrics emitted with only id + description/summary
+    desc = str(item.get("description") or item.get("summary") or "").strip()
+    if desc:
+        first_clause = re.split(r"[，。；;：:\r\n]", desc, maxsplit=1)[0].strip()
+        candidate = first_clause or desc
+        if len(candidate) > 28:
+            candidate = candidate[:28].rstrip()
+        if candidate:
+            return candidate
+    for key in (f"{kind}_id", "id"):
+        val = str(item.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
 def _normalize_blueprint_items(
     raw_items: Any,
     *,
@@ -1473,7 +1503,8 @@ def _normalize_blueprint_items(
         item = {"name": raw} if isinstance(raw, str) else (dict(raw) if isinstance(raw, dict) else None)
         if not item:
             continue
-        clean = sanitize_artifact_name(str(item.get("name") or ""))
+        raw_name = _extract_blueprint_item_raw_name(item, kind=kind)
+        clean = sanitize_artifact_name(raw_name)
         if not clean:
             continue
         if kind != "object" and _is_meta_analysis_item(clean):
@@ -1482,10 +1513,19 @@ def _normalize_blueprint_items(
             continue
         seen.add(clean)
         item["name"] = clean
-        if kind == "object" and tables:
-            resolved = resolve_table_data_source(item, tables)
-            if resolved:
-                item["data_source"] = resolved
+        if not item.get("summary") and item.get("description"):
+            item["summary"] = str(item["description"]).strip()
+        if kind == "object":
+            if not item.get("data_source"):
+                for tkey in ("source_table", "table_name", "table", "physical_table"):
+                    tval = str(item.get(tkey) or "").strip()
+                    if tval:
+                        item["data_source"] = tval
+                        break
+            if tables:
+                resolved = resolve_table_data_source(item, tables)
+                if resolved:
+                    item["data_source"] = resolved
         out.append(item)
     return out
 
@@ -1508,7 +1548,12 @@ def submit_blueprint_proposal(
     if not objects and not operations and not rules and not metrics:
         return {
             "ok": False,
-            "error": "蓝图不能为空：请至少提供非空的 objects 列表（含 name、summary 及可选 tables）。",
+            "error": "蓝图不能为空：请至少提供非空的 objects 列表（含 name、summary 及可选 data_source）。",
+        }
+    if isinstance(proposal.get("objects"), list) and proposal.get("objects") and not objects:
+        return {
+            "ok": False,
+            "error": "蓝图 objects 字段未能解析出任何有效对象名称，请确保每项包含标准字段 `name`（绑定物理表时附 `data_source`）。",
         }
 
     # Normalize consultation members & handoffs from the real expert team

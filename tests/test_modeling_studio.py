@@ -2499,3 +2499,51 @@ def test_guard_rail_enforces_leader_delegation_and_phase_orchestration(
     asyncio.run(rail.before_model_call(ctx_mc))
     banner3 = sections["modeling_workspace_facts"].content["cn"]
     assert "model_consumer" in banner3 and "create_task" in banner3
+
+
+def test_blueprint_normalization_accepts_llm_field_aliases(
+    isolated_data_dir: Path, tmp_path: Path
+) -> None:
+    """submit_blueprint_proposal preserves objects/rules when LLM emits object_name, source_table, or rule_id+description."""
+    del isolated_data_dir
+    sid = "sess-bp-aliases"
+    csv_p = tmp_path / "NCDS_CUST_DEPOSIT_GRO_LIST.csv"
+    csv_p.write_text("cust_id,bal\nC1,100\n", encoding="utf-8")
+    doc_p = tmp_path / "manual.md"
+    doc_p.write_text("# 财智账户卡\n财智账户卡卡号不能重复，单位客户可申领多张卡。\n", encoding="utf-8")
+    assert engine.prepare_session_sources(sid, file_paths=[str(csv_p), str(doc_p)], classify=False)["ok"] is True
+
+    res = engine.submit_blueprint_proposal(
+        sid,
+        {
+            "model_name": "财智账户卡模型",
+            "boundary_text": "测试字段别名容错",
+            "objects": [
+                {
+                    "object_id": "DT01",
+                    "object_name": "客户存款业务汇总宽表",
+                    "source_table": "NCDS_CUST_DEPOSIT_GRO_LIST",
+                    "description": "核心宽表",
+                }
+            ],
+            "rules": [
+                {
+                    "rule_id": "R01",
+                    "description": "财智账户卡卡号不能重复，单位客户可申领多张卡",
+                    "category": "账户管理",
+                }
+            ],
+            "operations": [{"operation_name": "开卡申请", "description": "单位客户申领财智账户卡"}],
+            "metrics": [{"metric_name": "自选账号数量", "description": "单次最多15个"}],
+        },
+    )
+    assert res["ok"] is True
+    bp = engine.get_session_state(sid)["blueprint"]
+    assert len(bp["objects"]) == 1
+    assert bp["objects"][0]["name"] == "客户存款业务汇总宽表"
+    assert bp["objects"][0]["data_source"] == "NCDS_CUST_DEPOSIT_GRO_LIST"
+    assert bp["objects"][0]["summary"] == "核心宽表"
+    assert len(bp["rules"]) == 1
+    assert bp["rules"][0]["name"] == "财智账户卡卡号不能重复"
+    assert len(bp["operations"]) == 1 and bp["operations"][0]["name"] == "开卡申请"
+    assert len(bp["metrics"]) == 1 and bp["metrics"][0]["name"] == "自选账号数量"

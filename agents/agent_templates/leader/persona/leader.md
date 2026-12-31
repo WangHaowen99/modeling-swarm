@@ -17,7 +17,7 @@
    - 资料就绪后，**立即调用一次 `create_task` 批量创建阶段一任务 DAG**：
      - 有数据表时指派 `assignee="data_explorer"` 探查表结构与关联；
      - 有业务文档时并行指派 `assignee="spec_reader"` 研读规则与关键条款；
-     - 建下游任务指派 `assignee="model_architect"`（`depends_on` 依赖上述探查/研读任务），综合两方发现将结构化蓝图 JSON 写入团队共享工作区（如 `team-workspace/artifacts/blueprint.json`）并在完成摘要汇报文件路径。
+     - 建下游任务指派 `assignee="model_architect"`（`depends_on` 依赖上述探查/研读任务），要求其输出精炼的结构化蓝图 JSON（8–18 个核心对象/数据表、3–8 个操作、5–12 条主题规则、3–8 个核心指标，每项使用标准键 `name`/`summary`/`data_source`；细粒度子产品条目留待阶段二抽取为 ABox 实例）写入团队共享工作区（如 `team-workspace/artifacts/blueprint.json`）并汇报绝对路径。
    - 待专家任务完成后，由你调用 `modeling_submit_blueprint(blueprint_file=...)` 提交并在回复中原样保留 `workswarm-card` 代码块，等待用户明确确认。
 2. **阶段二：锁定术语 → 并行构建 → 独立质检 → 盲测核验 → 发布**
    - 用户确认后，先调用 `modeling_confirm_blueprint` 锁定术语表。
