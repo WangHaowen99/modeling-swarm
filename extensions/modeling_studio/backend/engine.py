@@ -386,6 +386,110 @@ def get_session_state(session_id: str) -> dict[str, Any]:
     return loaded
 
 
+_MODELING_MCP_CONNECTORS = frozenset({
+    "modeling-admin",
+    "modeling-author",
+    "modeling-evidence",
+    "modeling-consume",
+})
+
+
+def _extract_tag_strings(raw_tags: Any) -> set[str]:
+    out: set[str] = set()
+    if not isinstance(raw_tags, (list, tuple, set)):
+        return out
+    for item in raw_tags:
+        if isinstance(item, str) and item.strip():
+            out.add(item.strip().lower())
+        elif isinstance(item, dict):
+            for v in item.values():
+                if isinstance(v, str) and v.strip():
+                    out.add(v.strip().lower())
+    return out
+
+
+def resolve_session_agent_group_name(session_id: str) -> str:
+    """Read ``agent_group_name`` recorded in WorkSwarm session metadata, if any."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    try:
+        from jiuwenswarm.server.runtime.session.session_metadata import (
+            get_session_metadata,
+        )
+
+        meta = get_session_metadata(sid)
+        if isinstance(meta, dict):
+            gn = str(meta.get("agent_group_name") or "").strip()
+            if gn:
+                return gn
+            tgi = meta.get("team_group_identity")
+            if isinstance(tgi, dict):
+                gn2 = str(tgi.get("name") or tgi.get("id") or "").strip()
+                if gn2:
+                    return gn2
+    except Exception:
+        pass
+    try:
+        meta_file = get_agent_sessions_dir() / safe_session_dirname(sid) / "metadata.json"
+        if meta_file.is_file():
+            raw = json.loads(meta_file.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw, dict):
+                gn = str(raw.get("agent_group_name") or "").strip()
+                if gn:
+                    return gn
+                tgi = raw.get("team_group_identity")
+                if isinstance(tgi, dict):
+                    return str(tgi.get("name") or tgi.get("id") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def is_modeling_agent_group(agent_group_name: str | None) -> bool:
+    """Return True if *agent_group_name* is modeling_team or a custom modeling group."""
+    gn = str(agent_group_name or "").strip()
+    if not gn:
+        return False
+    low = gn.lower()
+    if low in ("modeling_team", "modeling-studio", "modeling_studio"):
+        return True
+    try:
+        from jiuwenswarm.server.runtime.extension_package_manager import (
+            resolve_agent_group_dir,
+        )
+
+        gdir = resolve_agent_group_dir(gn)
+        if gdir is None:
+            return False
+        gpath = Path(gdir)
+        mf = gpath / "manifest.json"
+        if mf.is_file():
+            data = json.loads(mf.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(data, dict):
+                tags = _extract_tag_strings(data.get("tags"))
+                if tags & {MODELING_PLUGIN_ID, "modeling_studio", "建模工作室"}:
+                    return True
+        agents_dir = gpath / "agents"
+        if agents_dir.is_dir():
+            for child in agents_dir.iterdir():
+                amf = child / "manifest.json"
+                if not amf.is_file():
+                    continue
+                try:
+                    adata = json.loads(amf.read_text(encoding="utf-8", errors="ignore"))
+                except Exception:
+                    continue
+                if isinstance(adata, dict):
+                    for m in adata.get("mcps") or []:
+                        conn = str(m.get("connector") or "").strip() if isinstance(m, dict) else ""
+                        if conn in _MODELING_MCP_CONNECTORS:
+                            return True
+    except Exception:
+        pass
+    return False
+
+
 def is_modeling_session(
     session_id: str,
     *,
@@ -394,13 +498,14 @@ def is_modeling_session(
 ) -> bool:
     """Detect whether a session belongs to Modeling Studio without hardcoding modeling_team."""
     if agent_group_tags:
-        lower_tags = {str(t or "").strip().lower() for t in agent_group_tags}
-        if MODELING_PLUGIN_ID in lower_tags or "modeling_studio" in lower_tags:
+        lower_tags = _extract_tag_strings(agent_group_tags)
+        if lower_tags & {MODELING_PLUGIN_ID, "modeling_studio", "建模工作室"}:
             return True
-    if agent_group_name:
-        gn = str(agent_group_name).strip().lower()
-        if gn in ("modeling_team", "modeling-studio", "modeling_studio"):
-            return True
+    resolved_group = str(agent_group_name or "").strip()
+    if not resolved_group and session_id:
+        resolved_group = resolve_session_agent_group_name(session_id)
+    if resolved_group and is_modeling_agent_group(resolved_group):
+        return True
     if not session_id:
         return False
     loaded = state_store.load_session_state(session_id)
@@ -546,12 +651,35 @@ def discover_session_uploaded_files(
                     if f.is_file() and (f.name == p.name or f.name.endswith(p.name)):
                         _add_candidate(f)
 
-    # 2. Parse recent user media_items / uploaded_documents from session history.jsonl
+    # 2. Parse WorkSwarm desktop session_assets.json (uploaded documents)
+    assets_path = session_dir / "session_assets.json"
+    if assets_path.is_file():
+        try:
+            assets_data = json.loads(assets_path.read_text(encoding="utf-8", errors="ignore"))
+            asset_list = (
+                assets_data.get("assets")
+                if isinstance(assets_data, dict)
+                else (assets_data if isinstance(assets_data, list) else [])
+            )
+            if isinstance(asset_list, list):
+                for asset in asset_list:
+                    if not isinstance(asset, dict):
+                        continue
+                    kind = str(asset.get("kind") or "").strip().lower()
+                    src = str(asset.get("source") or "").strip().lower()
+                    if kind in ("document", "file", "") or src == "upload":
+                        for pk in ("path", "original_path"):
+                            if asset.get(pk):
+                                _add_candidate(asset[pk])
+        except Exception:
+            pass
+
+    # 3. Parse recent user media_items / uploaded_documents / @path refs from session history.jsonl
     history_path = session_dir / "history.jsonl"
     if history_path.is_file():
         try:
             lines = history_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-            for raw_line in reversed(lines[-200:]):
+            for raw_line in reversed(lines[-400:]):
                 try:
                     ev = json.loads(raw_line)
                 except Exception:
@@ -565,6 +693,8 @@ def discover_session_uploaded_files(
                 ):
                     for key in ("media_items", "uploaded_documents", "documents"):
                         items = container.get(key)
+                        if isinstance(items, dict) and isinstance(items.get("items"), list):
+                            items = items["items"]
                         if isinstance(items, list):
                             for item in items:
                                 if isinstance(item, dict):
@@ -578,6 +708,17 @@ def discover_session_uploaded_files(
                                 for pk in ("path", "original_path"):
                                     if item.get(pk):
                                         _add_candidate(item[pk])
+                if ev.get("role") == "user" and isinstance(ev.get("content"), str):
+                    user_text = ev["content"]
+                    for m in re.finditer(r'<file-content\s+path="([^"]+)"', user_text):
+                        _add_candidate(m.group(1))
+                    for m in re.finditer(
+                        r'(?:^|\s)@(?:"([^"]+)"|([^\s#]+))',
+                        user_text,
+                    ):
+                        raw_ref = (m.group(1) or m.group(2) or "").strip()
+                        if raw_ref and not raw_ref.startswith(("agent-", "agent:")):
+                            _add_candidate(raw_ref)
         except OSError:
             pass
 

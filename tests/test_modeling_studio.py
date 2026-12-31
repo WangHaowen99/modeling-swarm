@@ -2100,3 +2100,138 @@ def test_guard_rail_isolates_consumer_without_leaking_identity_across_members(
     ctx_a_read = _make_ctx(architect_agent, "read_file", {"file_path": str(doc)})
     asyncio.run(rail.before_tool_call(ctx_a_read))
     assert not ctx_a_read.extra.get("_skip_tool")
+
+
+def test_discover_session_uploaded_files_supports_desktop_assets_dict_media_and_at_refs(
+    isolated_data_dir: Path, tmp_path: Path
+) -> None:
+    """WorkSwarm Desktop registers uploads in session_assets.json, dict media_items, and @path content."""
+    del isolated_data_dir
+    f1 = tmp_path / "bank_tables.xlsx"
+    f2 = tmp_path / "product_card.docx"
+    f3 = tmp_path / "extra_note.md"
+    f1.write_bytes(b"PK\x03\x04fake-xlsx")
+    f2.write_bytes(b"PK\x03\x04fake-docx")
+    f3.write_text("# Note\ncontent\n", encoding="utf-8")
+
+    sid = "web_desktop_upload_case"
+    sess_dir = engine.get_agent_sessions_dir() / engine.safe_session_dirname(sid)
+    sess_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. session_assets.json (actual Desktop upload format)
+    (sess_dir / "session_assets.json").write_text(
+        json.dumps(
+            {
+                "assets": [
+                    {"asset_id": "a1", "kind": "document", "source": "upload", "path": str(f1)},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    # 2. history.jsonl with dict-shaped media_items + @path content + broken binary continuation line
+    user_ev = {
+        "role": "user",
+        "content": f"【上传文档】\n\n@{f3}",
+        "media_items": {
+            "items": [
+                {"type": "document", "filename": f2.name, "path": str(f2)},
+            ]
+        },
+    }
+    (sess_dir / "history.jsonl").write_text(
+        json.dumps(user_ev, ensure_ascii=False) + "\nNOT-VALID-JSON-BINARY-LINE\n",
+        encoding="utf-8",
+    )
+
+    found = engine.discover_session_uploaded_files(sid)
+    found_resolved = {p.resolve() for p in found}
+    assert f1.resolve() in found_resolved
+    assert f2.resolve() in found_resolved
+    assert f3.resolve() in found_resolved
+
+
+def test_guard_rail_turn1_detects_modeling_team_metadata_and_skips_plain_coding_team(
+    isolated_data_dir: Path, tmp_path: Path
+) -> None:
+    """Turn-1 modeling_team leader receives build_team + uploaded file banner; non-modeling leader stays untouched."""
+    del isolated_data_dir
+    import importlib.util
+
+    rail_path = _repo_root() / "rails" / "modeling_studio_guard" / "rail.py"
+    spec = importlib.util.spec_from_file_location("modeling_studio_guard_turn1_test", rail_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Case A: Brand-new modeling_team session BEFORE .modeling-state exists, with Desktop uploaded file
+    sid_m = "web_1a2ca1fb1ca_turn1model01"
+    sess_m = engine.get_agent_sessions_dir() / engine.safe_session_dirname(sid_m)
+    sess_m.mkdir(parents=True, exist_ok=True)
+    (sess_m / "metadata.json").write_text(
+        json.dumps({"session_id": sid_m, "agent_group_name": "modeling_team"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    doc = tmp_path / "xx银行数据表.xlsx"
+    doc.write_bytes(b"PK\x03\x04dummy")
+    (sess_m / "session_assets.json").write_text(
+        json.dumps({"assets": [{"kind": "document", "source": "upload", "path": str(doc)}]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    assert engine.is_modeling_session(sid_m) is True
+
+    sections: dict[str, Any] = {}
+
+    class _Builder:
+        def remove_section(self, name: str) -> None:
+            sections.pop(name, None)
+
+        def add_section(self, section: Any) -> None:
+            sections[section.name] = section
+
+    leader_m = SimpleNamespace(
+        card=SimpleNamespace(id=f"jiuwen_team_{sid_m}_team-leader", name="建模负责人"),
+        system_prompt_builder=_Builder(),
+    )
+    rail_m = mod.ModelingStudioGuardRail()
+    rail_m.init(leader_m)
+    ctx_m = SimpleNamespace(agent=leader_m, session=SimpleNamespace(session_id=sid_m), inputs={}, extra={})
+    asyncio.run(rail_m.before_model_call(ctx_m))
+
+    assert "modeling_workspace_facts" in sections
+    banner = sections["modeling_workspace_facts"].content["cn"]
+    assert "build_team" in banner
+    assert "modeling_prepare_sources" in banner
+    assert "xx银行数据表.xlsx" in banner
+
+    # Case B: Plain coding team session (no agent_group_name, no .modeling-state)
+    sid_c = "web_1a2ca1fb1ca_plaincode01"
+    sess_c = engine.get_agent_sessions_dir() / engine.safe_session_dirname(sid_c)
+    sess_c.mkdir(parents=True, exist_ok=True)
+    (sess_c / "metadata.json").write_text(
+        json.dumps({"session_id": sid_c, "agent_group_name": ""}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert engine.is_modeling_session(sid_c) is False
+
+    sections_c: dict[str, Any] = {}
+
+    class _BuilderC:
+        def remove_section(self, name: str) -> None:
+            sections_c.pop(name, None)
+
+        def add_section(self, section: Any) -> None:
+            sections_c[section.name] = section
+
+    leader_c = SimpleNamespace(
+        card=SimpleNamespace(id=f"jiuwen_team_{sid_c}_team-leader", name="TeamLeader"),
+        system_prompt_builder=_BuilderC(),
+    )
+    assert mod._resolve_declared_modeling_connectors(leader_c, sid=sid_c) == []
+    rail_c = mod.ModelingStudioGuardRail()
+    rail_c.init(leader_c)
+    ctx_c = SimpleNamespace(agent=leader_c, session=SimpleNamespace(session_id=sid_c), inputs={}, extra={})
+    asyncio.run(rail_c.before_model_call(ctx_c))
+    assert "modeling_workspace_facts" not in sections_c

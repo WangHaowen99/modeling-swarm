@@ -87,10 +87,10 @@ _CONSUMER_ALLOWED_BASE_TOOLS = frozenset({
 })
 
 _TEAM_AGENT_PREFIX_RE = re.compile(
-    r"^jiuwen_team_[A-Za-z0-9]+_[0-9a-fA-F]+_[0-9a-fA-F]+_"
+    r"^jiuwen_team_[A-Za-z0-9]+_[A-Za-z0-9]+_[A-Za-z0-9]+_"
 )
 _TEAM_SESSION_EXTRACT_RE = re.compile(
-    r"^jiuwen_team_([A-Za-z0-9]+_[0-9a-fA-F]+_[0-9a-fA-F]+)(?:_|$)"
+    r"^jiuwen_team_([A-Za-z0-9]+_[A-Za-z0-9]+_[A-Za-z0-9]+)(?:_|$)"
 )
 
 
@@ -117,7 +117,9 @@ def _normalize_member_id(raw: str, *, team_name: str = "") -> str:
         s = s[len(team_name) + 1 :]
     s = _TEAM_AGENT_PREFIX_RE.sub("", s)
     low = s.lower()
-    if low in ("team-leader", "team_leader", "leader"):
+    if low in ("team-leader", "team_leader", "leader") or low.endswith(
+        ("_team-leader", "_team_leader", "_leader")
+    ):
         return "leader"
     return s
 
@@ -181,11 +183,42 @@ def _is_blind_consumer_agent(agent: Any) -> bool:
     return False
 
 
-def _resolve_declared_modeling_connectors(agent: Any) -> list[str]:
-    """Read an expert's declared ``modeling-*`` connectors from its installed manifest."""
+def _resolve_session_agent_group(agent: Any, sid: str = "") -> str:
+    """Resolve active AgentGroup name from agent metadata or WorkSwarm session metadata."""
+    card = getattr(agent, "card", None) or getattr(agent, "agent_card", None)
+    meta = getattr(card, "metadata", None) if card is not None else None
+    if isinstance(meta, dict):
+        gn = str(meta.get("agent_group_name") or "").strip()
+        if gn:
+            return gn
+    if sid:
+        try:
+            gn = engine.resolve_session_agent_group_name(sid)
+            if gn:
+                return gn
+        except Exception:
+            pass
+    return ""
+
+
+def _resolve_declared_modeling_connectors(agent: Any, *, sid: str = "") -> list[str]:
+    """Read an expert's declared ``modeling-*`` connectors from its installed manifest.
+
+    Avoids polluting unrelated non-modeling sessions (e.g. generic ``leader`` in
+    a plain coding team) by only falling back to ``modeling_team`` when the
+    session is actually a Modeling Studio session or the member is a standalone
+    custom modeling template / blind consumer.
+    """
     member = _extract_member_name(agent)
     if not member:
         return []
+    group_name = _resolve_session_agent_group(agent, sid)
+    is_modeling = _is_blind_consumer_agent(agent) or engine.is_modeling_session(
+        sid, agent_group_name=group_name or None
+    )
+    if not is_modeling and member in ("leader", "teammate"):
+        return []
+
     candidates: list[Path] = []
     try:
         from jiuwenswarm.server.runtime.extension_package_manager import (
@@ -201,12 +234,11 @@ def _resolve_declared_modeling_connectors(agent: Any) -> list[str]:
         except Exception:
             pass
 
-        # 2. Installed agent_group member manifest (custom group or default modeling_team)
+        # 2. Installed agent_group member manifest (prefer active session group)
         group_names: list[str] = []
-        meta = getattr(getattr(agent, "card", None), "metadata", None)
-        if isinstance(meta, dict) and isinstance(meta.get("agent_group_name"), str):
-            group_names.append(meta["agent_group_name"].strip())
-        if "modeling_team" not in group_names:
+        if group_name:
+            group_names.append(group_name)
+        if is_modeling and "modeling_team" not in group_names:
             group_names.append("modeling_team")
         for gname in group_names:
             if not gname:
@@ -220,15 +252,16 @@ def _resolve_declared_modeling_connectors(agent: Any) -> list[str]:
     except Exception:
         pass
 
-    # 3. Companion resource root fallback (repo / bundled layout)
-    try:
-        from jiuwenswarm.extensions.modeling_studio.extension import _find_resource_root
+    # 3. Companion resource root fallback (repo / bundled layout, modeling sessions only)
+    if is_modeling:
+        try:
+            from jiuwenswarm.extensions.modeling_studio.extension import _find_resource_root
 
-        res_root = _find_resource_root()
-        candidates.append(res_root / "agents" / "agent_templates" / member / "manifest.json")
-        candidates.append(res_root / "agents" / "agent_groups" / "modeling_team" / "agents" / member / "manifest.json")
-    except Exception:
-        pass
+            res_root = _find_resource_root()
+            candidates.append(res_root / "agents" / "agent_templates" / member / "manifest.json")
+            candidates.append(res_root / "agents" / "agent_groups" / "modeling_team" / "agents" / member / "manifest.json")
+        except Exception:
+            pass
 
     try:
         from openjiuwen.harness.resources.template_card import load_agent_template_card
@@ -353,12 +386,12 @@ class ModelingStudioGuardRail(DeepAgentRail):
             self._agent = None
         super().uninit(agent)
 
-    async def _ensure_declared_modeling_mcps(self, agent: Any) -> list[str]:
+    async def _ensure_declared_modeling_mcps(self, agent: Any, *, sid: str = "") -> list[str]:
         """Idempotently attach this expert's declared ``modeling-*`` MCP servers."""
         if agent is None:
             return []
         member = _extract_member_name(agent)
-        declared = _resolve_declared_modeling_connectors(agent)
+        declared = _resolve_declared_modeling_connectors(agent, sid=sid)
         if not declared:
             logger.debug("[ModelingStudioGuard] no declared modeling MCPs for member=%r (card=%r)", member, getattr(getattr(agent, "card", None), "id", None))
             return []
@@ -442,17 +475,19 @@ class ModelingStudioGuardRail(DeepAgentRail):
 
     async def before_invoke(self, ctx: AgentCallbackContext) -> None:
         agent = self._current_agent(ctx)
+        sid = self._resolve_session_id(ctx)
         if agent is not None:
-            await self._ensure_declared_modeling_mcps(agent)
+            await self._ensure_declared_modeling_mcps(agent, sid=sid)
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
         agent = self._current_agent(ctx)
-        if agent is not None:
-            await self._ensure_declared_modeling_mcps(agent)
-
         sid = self._resolve_session_id(ctx)
+        if agent is not None:
+            await self._ensure_declared_modeling_mcps(agent, sid=sid)
+
+        group_name = _resolve_session_agent_group(agent, sid)
         is_consumer = self._is_blind_consumer(ctx)
-        if not is_consumer and not engine.is_modeling_session(sid):
+        if not is_consumer and not engine.is_modeling_session(sid, agent_group_name=group_name or None):
             return
         ws = self._resolve_workspace(ctx)
         if ws is None:
@@ -462,15 +497,37 @@ class ModelingStudioGuardRail(DeepAgentRail):
             return
         st = engine.get_session_state(sid) if sid else {}
         facts = st.get("workspace_facts") or engine.compute_workspace_facts(ws, st)
+        member = _extract_member_name(agent)
         if is_consumer:
             txt = (
                 f"[ModelingStudioGuard | blind_consumer | {facts.get('summary_text', '')}]\n"
                 "你是严格只读、与原始文档物理隔离的知识消费专家，仅可调用 modeling-consume 只读工具作答。"
             )
+        elif member == "leader" and int(facts.get("source_count") or 0) == 0:
+            uploaded = engine.discover_session_uploaded_files(sid) if sid else []
+            group_label = group_name or "modeling_team"
+            if uploaded:
+                names = "、".join(p.name for p in uploaded[:12])
+                if len(uploaded) > 12:
+                    names += f" 等共 {len(uploaded)} 份"
+                txt = (
+                    f"[ModelingStudioGuard | {group_label} | 待初始化 | 已检测到用户上传资料：{names}]\n"
+                    "用户已选中建模专家团并上传上述资料。若尚未拉起团队，请第一步立即调用 `build_team` 拉起建模专家团；"
+                    "随后立即调用 `modeling_prepare_sources` 完成资料解析与分类，再动态组织专家协作；不要反问用户想对文件做什么。\n"
+                    "工作区原稿目录（resource/）与已发布快照（releases/）为只读保护区域，禁止覆盖。"
+                )
+            else:
+                txt = (
+                    f"[ModelingStudioGuard | {group_label} | 工作区尚未准备资料]\n"
+                    "用户已选中建模专家团进入本会话。若用户表达了开始/建模意图且已给出资料路径，"
+                    "请立即调用 `build_team` 拉起建模专家团并调用 `modeling_prepare_sources` 准备资料；"
+                    "若尚未上传任何资料，请以建模负责人身份引导用户上传业务文档或数据表。\n"
+                    "工作区原稿目录（resource/）与已发布快照（releases/）为只读保护区域，禁止覆盖。"
+                )
         else:
             txt = (
                 f"[ModelingStudioGuard | {facts.get('summary_text', '')}]\n"
-                "工作区原件目录（resource/）与已发布快照（releases/）为只读保护区域，禁止覆盖。"
+                "工作区原稿目录（resource/）与已发布快照（releases/）为只读保护区域，禁止覆盖。"
             )
         builder.remove_section("modeling_workspace_facts")
         builder.add_section(PromptSection(name="modeling_workspace_facts", content={"cn": txt, "en": txt}))
@@ -489,7 +546,8 @@ class ModelingStudioGuardRail(DeepAgentRail):
         is_consumer = self._is_blind_consumer(ctx)
 
         # Fast-path no-op for non-modeling sessions
-        if not is_consumer and not base.startswith("modeling_") and not engine.is_modeling_session(sid):
+        group_name = _resolve_session_agent_group(self._current_agent(ctx), sid)
+        if not is_consumer and not base.startswith("modeling_") and not engine.is_modeling_session(sid, agent_group_name=group_name or None):
             return
 
         # 1. Strict blind-consumer isolation
