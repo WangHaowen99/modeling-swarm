@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +33,7 @@ from jiuwenswarm.extensions.modeling_studio.backend.core.workspace_guard import 
     record_blocked_write,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("jiuwenswarm.extensions.modeling_studio.guard")
 
 _MODELING_MCP_NAMES = frozenset({
     "modeling-admin",
@@ -41,16 +42,21 @@ _MODELING_MCP_NAMES = frozenset({
     "modeling-consume",
 })
 
-_WRITE_BASE_TOOLS = frozenset({
+_MODELING_WRITE_BASE_TOOLS = frozenset({
+    "modeling_write_artifact",
+    "modeling_apply_surgical_diff",
+})
+
+_GENERIC_WRITE_BASE_TOOLS = frozenset({
     "write_file",
     "edit_file",
     "delete_file",
     "apply_patch",
     "write",
     "edit",
-    "modeling_write_artifact",
-    "modeling_apply_surgical_diff",
 })
+
+_WRITE_BASE_TOOLS = _MODELING_WRITE_BASE_TOOLS | _GENERIC_WRITE_BASE_TOOLS
 
 _CONSUMER_ALLOWED_BASE_TOOLS = frozenset({
     # modeling-consume (8 strict read-only tools)
@@ -62,6 +68,8 @@ _CONSUMER_ALLOWED_BASE_TOOLS = frozenset({
     "modeling_run_compute_unit",
     "modeling_ask_consumer",
     "modeling_batch_answer_cases",
+    # Progressive tool discovery (only searches tools already in this agent's ability_manager)
+    "tool_search",
     # Team coordination primitives
     "send_message",
     "broadcast_message",
@@ -78,6 +86,13 @@ _CONSUMER_ALLOWED_BASE_TOOLS = frozenset({
     "finish_task",
 })
 
+_TEAM_AGENT_PREFIX_RE = re.compile(
+    r"^jiuwen_team_[A-Za-z0-9]+_[0-9a-fA-F]+_[0-9a-fA-F]+_"
+)
+_TEAM_SESSION_EXTRACT_RE = re.compile(
+    r"^jiuwen_team_([A-Za-z0-9]+_[0-9a-fA-F]+_[0-9a-fA-F]+)(?:_|$)"
+)
+
 
 def _base_tool_name(raw: str) -> str:
     s = str(raw or "").strip()
@@ -92,19 +107,64 @@ def _base_tool_name(raw: str) -> str:
     return s
 
 
+def _normalize_member_id(raw: str, *, team_name: str = "") -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if ":" in s:
+        s = s.rsplit(":", 1)[-1]
+    if team_name and s.startswith(f"{team_name}_"):
+        s = s[len(team_name) + 1 :]
+    s = _TEAM_AGENT_PREFIX_RE.sub("", s)
+    low = s.lower()
+    if low in ("team-leader", "team_leader", "leader"):
+        return "leader"
+    return s
+
+
+def _get_active_team_backend() -> Any:
+    try:
+        from openjiuwen.agent_teams.rails.team_context import get_team_backend
+
+        return get_team_backend()
+    except Exception:
+        return None
+
+
 def _extract_member_name(agent: Any) -> str:
     if agent is None:
         return ""
-    for attr in ("member_name", "name"):
-        val = str(getattr(agent, attr, "") or "").strip()
-        if val:
-            return val.rsplit(":", 1)[-1]
+    backend = _get_active_team_backend()
+    team_name = str(getattr(backend, "team_name", "") or "").strip() if backend is not None else ""
+
+    # 1. Explicit member_name on agent
+    val = str(getattr(agent, "member_name", "") or "").strip()
+    if val:
+        norm = _normalize_member_id(val, team_name=team_name)
+        if norm:
+            return norm
+
+    # 2. card.id BEFORE card.name (in WorkSwarm Team mode card.name is localized Chinese display name
+    #    like "建模负责人", whereas card.id is "jiuwen_team_web_<sid>_team-leader" / "..._data_explorer")
     card = getattr(agent, "card", None) or getattr(agent, "agent_card", None)
     if card is not None:
-        for attr in ("name", "id"):
+        for attr in ("id", "name"):
             val = str(getattr(card, attr, "") or "").strip()
             if val:
-                return val.rsplit(":", 1)[-1]
+                norm = _normalize_member_id(val, team_name=team_name)
+                if norm:
+                    return norm
+
+    # 3. Fallback to agent.name or active team backend member_name
+    val = str(getattr(agent, "name", "") or "").strip()
+    if val:
+        norm = _normalize_member_id(val, team_name=team_name)
+        if norm:
+            return norm
+    if backend is not None:
+        bmem = str(getattr(backend, "member_name", "") or "").strip()
+        if bmem:
+            return _normalize_member_id(bmem, team_name=team_name)
     return ""
 
 
@@ -188,6 +248,26 @@ def _resolve_declared_modeling_connectors(agent: Any) -> list[str]:
     return []
 
 
+def _is_inside_active_team_workspace(raw_target: str, sid: str) -> bool:
+    """Allow teammates to write intermediate handoff notes inside their own AgentTeam workspace."""
+    raw = str(raw_target or "").strip()
+    if not raw:
+        return False
+    p = Path(raw)
+    if not p.is_absolute() or ".." in p.parts:
+        return False
+    norm = str(p.resolve()).replace("\\", "/").lower()
+    if "/.agent_teams/" not in norm:
+        return False
+    if sid and f"jiuwen_team_{sid.lower()}" in norm:
+        return True
+    backend = _get_active_team_backend()
+    team_name = str(getattr(backend, "team_name", "") or "").strip().lower() if backend is not None else ""
+    if team_name and f"/.agent_teams/{team_name}/" in norm:
+        return True
+    return False
+
+
 class ModelingStudioGuardRail(DeepAgentRail):
     """Global workspace boundary, MCP connector mounting, session_id injection & blind-consumer guard."""
 
@@ -207,6 +287,14 @@ class ModelingStudioGuardRail(DeepAgentRail):
         self._agent: Any = None
         self._mounted_servers: set[str] = set()
 
+    def _current_agent(self, ctx: AgentCallbackContext | None = None) -> Any:
+        """Always prefer ``ctx.agent`` so even a shared rail instance never leaks identity across members."""
+        if ctx is not None:
+            ctx_agent = getattr(ctx, "agent", None)
+            if ctx_agent is not None:
+                return ctx_agent
+        return self._agent
+
     def _resolve_session_id(self, ctx: AgentCallbackContext | None = None) -> str:
         if self._explicit_session_id:
             return self._explicit_session_id
@@ -223,7 +311,16 @@ class ModelingStudioGuardRail(DeepAgentRail):
             if sess is not None:
                 sid = str(getattr(sess, "session_id", "") or "").strip()
                 if sid:
-                    return sid
+                    m = _TEAM_SESSION_EXTRACT_RE.match(sid)
+                    return m.group(1) if m else sid
+        agent = self._current_agent(ctx)
+        card = getattr(agent, "card", None) if agent is not None else None
+        if card is not None:
+            for attr in ("id", "name"):
+                val = str(getattr(card, attr, "") or "").strip()
+                m = _TEAM_SESSION_EXTRACT_RE.match(val)
+                if m:
+                    return m.group(1)
         return ""
 
     def _resolve_workspace(self, ctx: AgentCallbackContext | None = None) -> Path | None:
@@ -237,8 +334,7 @@ class ModelingStudioGuardRail(DeepAgentRail):
     def _is_blind_consumer(self, ctx: AgentCallbackContext | None = None) -> bool:
         if self._force_blind_consumer:
             return True
-        agent = getattr(ctx, "agent", None) if ctx is not None else self._agent
-        return _is_blind_consumer_agent(agent) or _is_blind_consumer_agent(self._agent)
+        return _is_blind_consumer_agent(self._current_agent(ctx))
 
     def init(self, agent: Any) -> None:
         super().init(agent)
@@ -248,22 +344,30 @@ class ModelingStudioGuardRail(DeepAgentRail):
         builder = getattr(agent, "system_prompt_builder", None)
         if builder is not None:
             builder.remove_section("modeling_workspace_facts")
-        self._mounted_servers.clear()
-        self._agent = None
+        card = getattr(agent, "card", None)
+        agent_tag = str(getattr(card, "id", "") or _extract_member_name(agent) or "")
+        if agent_tag:
+            prefix = f"{agent_tag}:"
+            self._mounted_servers = {k for k in self._mounted_servers if not k.startswith(prefix)}
+        if self._agent is agent:
+            self._agent = None
         super().uninit(agent)
 
     async def _ensure_declared_modeling_mcps(self, agent: Any) -> list[str]:
         """Idempotently attach this expert's declared ``modeling-*`` MCP servers."""
         if agent is None:
             return []
+        member = _extract_member_name(agent)
         declared = _resolve_declared_modeling_connectors(agent)
         if not declared:
+            logger.debug("[ModelingStudioGuard] no declared modeling MCPs for member=%r (card=%r)", member, getattr(getattr(agent, "card", None), "id", None))
             return []
         if _is_blind_consumer_agent(agent):
             declared = [c for c in declared if c == "modeling-consume"]
 
         try:
             from openjiuwen.core.runner import Runner
+            from openjiuwen.core.foundation.tool.mcp.base import mcp_model_tool_name
             from jiuwenswarm.common.mcp_config import build_mcp_server_config
             from jiuwenswarm.server.runtime.mcp.state_store import get_mcp_record
         except Exception:
@@ -304,25 +408,45 @@ class ModelingStudioGuardRail(DeepAgentRail):
                     for tid in Runner.resource_mgr.get_mcp_tool_ids(mcp_cfg.server_id):
                         Runner.resource_mgr.add_resource_tag(tid, agent_tag)
 
+                # Mark this expert's declared modeling-* MCP tools as DIRECT exposure so
+                # progressive-tool agents see their core modeling tools immediately without
+                # extra tool_search round-trips.
+                direct_names: set[str] = set()
+                try:
+                    tool_infos = await Runner.resource_mgr.get_mcp_tool_infos(server_id=mcp_cfg.server_id)
+                    for ti in tool_infos or ():
+                        if getattr(ti, "name", None):
+                            direct_names.add(mcp_model_tool_name(mcp_cfg.server_name, ti.name))
+                except Exception:
+                    pass
+
                 for target in (agent, getattr(agent, "_react_agent", None)):
                     am = getattr(target, "ability_manager", None) if target is not None else None
                     if am is not None:
+                        if direct_names and hasattr(am, "_direct_tool_names") and isinstance(am._direct_tool_names, set):
+                            am._direct_tool_names.update(direct_names)
                         am.add(mcp_cfg)
 
                 self._mounted_servers.add(cache_key)
                 mounted_now.append(conn_name)
+                logger.info(
+                    "[ModelingStudioGuard] mounted MCP %s (%d tools) on %s",
+                    conn_name,
+                    len(direct_names),
+                    agent_tag,
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("ModelingStudioGuardRail MCP mount skipped for %s: %s", conn_name, exc)
 
         return mounted_now
 
     async def before_invoke(self, ctx: AgentCallbackContext) -> None:
-        agent = getattr(ctx, "agent", None) or self._agent
+        agent = self._current_agent(ctx)
         if agent is not None:
             await self._ensure_declared_modeling_mcps(agent)
 
     async def before_model_call(self, ctx: AgentCallbackContext) -> None:
-        agent = getattr(ctx, "agent", None) or self._agent
+        agent = self._current_agent(ctx)
         if agent is not None:
             await self._ensure_declared_modeling_mcps(agent)
 
@@ -409,6 +533,8 @@ class ModelingStudioGuardRail(DeepAgentRail):
                 or ""
             ).strip()
             if not raw_target:
+                return
+            if base in _GENERIC_WRITE_BASE_TOOLS and _is_inside_active_team_workspace(raw_target, sid):
                 return
             allowed, norm_rel, reason = is_workspace_writable_path(ws, raw_target)
             if not allowed:

@@ -881,6 +881,78 @@ def _grade_numeric_case(ans: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+
+def _extract_reference_text(val: Any) -> str:
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, dict):
+        for k in ("reference", "reference_answer", "ground_truth", "expected", "answer"):
+            v = val.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return ""
+
+
+def _merge_eval_references(
+    answers: list[dict[str, Any]],
+    references: dict[str, Any] | list[Any] | None = None,
+    references_file: str | None = None,
+) -> list[dict[str, Any]]:
+    """Attach ground-truth reference answers provided by result_verifier to blind consumer answers."""
+    merged = [dict(a) for a in answers]
+    ref_payload: Any = references
+    if ref_payload is None and str(references_file or "").strip():
+        rf = Path(str(references_file).strip())
+        if not rf.is_file():
+            raise FileNotFoundError(f"references_file 不存在: {references_file}")
+        raw = json.loads(rf.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and ("references" in raw or "cases" in raw):
+            ref_payload = raw.get("references") if "references" in raw else raw.get("cases")
+        else:
+            ref_payload = raw
+    if not ref_payload:
+        return merged
+
+    by_id: dict[str, str] = {}
+    by_q: dict[str, str] = {}
+    positional: list[str] = []
+
+    if isinstance(ref_payload, dict):
+        for k, v in ref_payload.items():
+            txt = _extract_reference_text(v)
+            if txt:
+                ks = str(k).strip()
+                by_id[ks] = txt
+                by_q[ks] = txt
+    elif isinstance(ref_payload, list):
+        for item in ref_payload:
+            if isinstance(item, str):
+                positional.append(item.strip())
+            elif isinstance(item, dict):
+                txt = _extract_reference_text(item)
+                if not txt:
+                    continue
+                cid = str(item.get("id") or item.get("case_id") or "").strip()
+                q = str(item.get("question") or "").strip()
+                if cid:
+                    by_id[cid] = txt
+                if q:
+                    by_q[q] = txt
+                positional.append(txt)
+
+    for idx, a in enumerate(merged):
+        if str(a.get("reference") or "").strip():
+            continue
+        cid = str(a.get("id") or "").strip()
+        q = str(a.get("question") or "").strip()
+        ref_txt = by_id.get(cid) or by_q.get(q) or ""
+        if not ref_txt and len(positional) == len(merged):
+            ref_txt = positional[idx]
+        if ref_txt:
+            a["reference"] = ref_txt
+    return merged
+
+
 def grade_eval_answers(
     workspace: Path,
     *,
@@ -890,6 +962,8 @@ def grade_eval_answers(
     grader_mode: str = "auto",
     concurrency: int = 6,
     suite_name: str = "模型自测题集",
+    references: dict[str, Any] | list[Any] | None = None,
+    references_file: str | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Independently grade `.modeling-state/eval_answers.json` without exposing raw source documents."""
@@ -904,6 +978,10 @@ def grade_eval_answers(
     answers = list(answers_payload.get("answers") or [])
     if not answers:
         return {"ok": False, "error": "答卷列表为空。"}
+    try:
+        answers = _merge_eval_references(answers, references=references, references_file=references_file)
+    except Exception as exc:
+        return {"ok": False, "error": f"加载参考答案失败：{exc}"}
 
     effective_mode = grader_mode
     if effective_mode == "auto":
@@ -949,13 +1027,13 @@ def grade_eval_answers(
                         "missing_points": [],
                         "wrong_points": [],
                     }
-                elif not a.get("reference"):
+                elif not str(a.get("reference") or "").strip():
                     res = {
                         "id": a["id"],
                         "question": a.get("question") or "",
-                        "verdict": "pass",
-                        "score": 1.0,
-                        "reason": "已完成隔离作答（该题未提供参考答案，仅核验答卷完整性）。",
+                        "verdict": "ungraded",
+                        "score": 0.0,
+                        "reason": "未提供标准参考答案，无法执行独立裁判评分（请由结果核验员通过 references 或 references_file 传入依据原始资料整理的标准答案后重新评分）。",
                         "missing_points": [],
                         "wrong_points": [],
                     }
@@ -1030,8 +1108,11 @@ def grade_eval_answers(
     pass_cnt = sum(1 for c in ordered_cases if c["verdict"] == "pass")
     partial_cnt = sum(1 for c in ordered_cases if c["verdict"] == "partial")
     fail_cnt = sum(1 for c in ordered_cases if c["verdict"] == "fail")
-    avg_score = round(sum(float(c["score"]) for c in ordered_cases) / max(n, 1), 4)
-    strict_pass_rate = round(pass_cnt / max(n, 1), 4)
+    ungraded_cnt = sum(1 for c in ordered_cases if c["verdict"] == "ungraded")
+    graded_cases = [c for c in ordered_cases if c["verdict"] != "ungraded"]
+    graded_n = len(graded_cases)
+    avg_score = round(sum(float(c["score"]) for c in graded_cases) / graded_n, 4) if graded_n > 0 else 0.0
+    strict_pass_rate = round(pass_cnt / graded_n, 4) if graded_n > 0 else 0.0
 
     # Preserve baseline score from the first evaluation run for delta comparison
     rep_path = ws / ".modeling-state" / "eval_report.json"
@@ -1056,6 +1137,8 @@ def grade_eval_answers(
         "run_number": run_number,
         "model_digest": answers_payload.get("model_digest") or compute_model_digest(ws),
         "total": n,
+        "graded": graded_n,
+        "ungraded": ungraded_cnt,
         "pass": pass_cnt,
         "partial": partial_cnt,
         "fail": fail_cnt,
@@ -1071,6 +1154,11 @@ def grade_eval_answers(
         "cases": ordered_cases,
         "updated_at": time.time(),
     }
+    if ungraded_cnt > 0:
+        report["warning"] = (
+            f"有 {ungraded_cnt}/{n} 题缺少参考答案未参与独立裁判评分（不会自动判满分）。"
+            "请结果核验员依据原始资料通过 references 或 references_file 传入标准答案后重新调用 modeling_grade_answers。"
+        )
     rep_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     update_progress(
         ws,
@@ -1078,7 +1166,11 @@ def grade_eval_answers(
         label="测试题评测完成",
         done=n,
         total=n,
-        detail=f"通过 {pass_cnt} · 部分通过 {partial_cnt} · 未通过 {fail_cnt}（综合分 {round(avg_score * 100, 1)}）",
+        detail=(
+            f"通过 {pass_cnt} · 部分通过 {partial_cnt} · 未通过 {fail_cnt}"
+            + (f" · 待补参考答案 {ungraded_cnt}" if ungraded_cnt else "")
+            + f"（综合分 {round(avg_score * 100, 1)}）"
+        ),
         running=False,
         elapsed_s=total_eval_s,
         concurrency=concurrency,

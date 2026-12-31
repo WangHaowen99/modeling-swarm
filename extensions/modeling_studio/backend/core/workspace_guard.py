@@ -51,6 +51,8 @@ def normalize_workspace_relpath(workspace: Path, raw_target: str) -> tuple[bool,
             rel = rel[2:]
         if not rel or ".." in Path(rel).parts:
             return False, rel, f"非法相对路径（不允许越界或空路径）：{raw!r}"
+        if any(ch in rel for ch in _ILLEGAL_CHARS):
+            return False, rel, f"路径包含非法字符：{raw!r}"
         resolved = (ws / rel).resolve()
         if not resolved.is_relative_to(ws):
             return False, rel, f"解析后路径越界工作区：{raw!r}"

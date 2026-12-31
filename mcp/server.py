@@ -109,34 +109,158 @@ async def modeling_map_extract_chunks(
     )
 
 
+
+
+def _coerce_dict(val: dict[str, Any] | str | None, field_name: str = "params") -> dict[str, Any] | None:
+    if val is None or isinstance(val, dict):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return {}
+        import json as _json
+        try:
+            parsed = _json.loads(s)
+        except Exception as exc:
+            raise ValueError(f"{field_name} 不是合法的 JSON 对象: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{field_name} 必须是 JSON 对象 (dict)，当前为 {type(parsed).__name__}")
+        return parsed
+    raise ValueError(f"{field_name} 必须是 dict，当前为 {type(val).__name__}")
+
+
+def _coerce_list(val: list[Any] | str | None, field_name: str = "items") -> list[Any] | None:
+    if val is None or isinstance(val, list):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return []
+        import json as _json
+        try:
+            parsed = _json.loads(s)
+        except Exception as exc:
+            raise ValueError(f"{field_name} 不是合法的 JSON 数组: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise ValueError(f"{field_name} 必须是 JSON 数组 (list)，当前为 {type(parsed).__name__}")
+        return parsed
+    raise ValueError(f"{field_name} 必须是 list，当前为 {type(val).__name__}")
+
+
+def _coerce_dict_or_list(val: dict[str, Any] | list[Any] | str | None, field_name: str = "references") -> dict[str, Any] | list[Any] | None:
+    if val is None or isinstance(val, (dict, list)):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        import json as _json
+        try:
+            parsed = _json.loads(s)
+        except Exception as exc:
+            raise ValueError(f"{field_name} 不是合法的 JSON 对象或数组: {exc}") from exc
+        if not isinstance(parsed, (dict, list)):
+            raise ValueError(f"{field_name} 必须是 dict 或 list，当前为 {type(parsed).__name__}")
+        return parsed
+    raise ValueError(f"{field_name} 必须是 dict 或 list，当前为 {type(val).__name__}")
+
+
+def _load_blueprint_file_payload(blueprint_file: str) -> dict[str, Any]:
+    """Load a blueprint JSON file (or ```json fenced block inside a Markdown file)."""
+    import json as _json
+    import re as _re
+    from pathlib import Path as _Path
+
+    raw_path = str(blueprint_file or "").strip()
+    if not raw_path:
+        return {}
+    p = _Path(raw_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"blueprint_file 不存在: {raw_path}")
+    text = p.read_text(encoding="utf-8")
+    try:
+        data = _json.loads(text)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    for m in _re.finditer(r"```(?:json)?\s*([\s\S]*?)```", text, flags=_re.IGNORECASE):
+        try:
+            data = _json.loads(m.group(1).strip())
+            if isinstance(data, dict) and any(k in data for k in ("objects", "operations", "rules", "metrics")):
+                return data
+        except Exception:
+            continue
+    raise ValueError(f"无法从 blueprint_file 解析出包含 objects/operations/rules/metrics 的 JSON 对象: {raw_path}")
+
+
 @admin_mcp.tool(name="modeling_submit_blueprint")
 async def modeling_submit_blueprint(
     session_id: str = "",
     model_name: str = "",
     boundary_text: str = "",
     segmentation_mode: str = "",
-    segmentation_options: list[dict[str, Any]] | None = None,
-    objects: list[dict[str, Any]] | None = None,
-    operations: list[dict[str, Any]] | None = None,
-    rules: list[dict[str, Any]] | None = None,
-    metrics: list[dict[str, Any]] | None = None,
+    segmentation_options: list[dict[str, Any]] | str | None = None,
+    objects: list[dict[str, Any]] | str | None = None,
+    operations: list[dict[str, Any]] | str | None = None,
+    rules: list[dict[str, Any]] | str | None = None,
+    metrics: list[dict[str, Any]] | str | None = None,
     consultation_summary: str = "",
-    consultation_messages: list[dict[str, Any]] | None = None,
-    flow_stages: list[dict[str, Any]] | None = None,
+    consultation_messages: list[dict[str, Any]] | str | None = None,
+    flow_stages: list[dict[str, Any]] | str | None = None,
+    blueprint_file: str = "",
 ) -> dict[str, Any]:
-    """提交专家会诊记录与待确认建模方案，并输出《建模方案确认卡》等待用户确认。"""
+    """提交专家会诊记录与待确认建模方案，并输出《建模方案确认卡》等待用户确认。
+
+    提示：为避免超大 JSON 参数被截断，每个对象只需传精简字段（name、summary、可选 tables 列表），
+    或由架构师把完整蓝图 JSON 写入文件后通过 blueprint_file 路径传入。objects 不能为空。
+    """
+    file_data: dict[str, Any] = {}
+    if str(blueprint_file or "").strip():
+        try:
+            file_data = _load_blueprint_file_payload(blueprint_file)
+        except Exception as exc:
+            return {"ok": False, "error": f"读取 blueprint_file 失败: {exc}"}
+
+    try:
+        c_seg = _coerce_list(segmentation_options, "segmentation_options")
+        c_obj = _coerce_list(objects, "objects")
+        c_ops = _coerce_list(operations, "operations")
+        c_rules = _coerce_list(rules, "rules")
+        c_metrics = _coerce_list(metrics, "metrics")
+        c_msgs = _coerce_list(consultation_messages, "consultation_messages")
+        c_flow = _coerce_list(flow_stages, "flow_stages")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    eff_objects = c_obj or file_data.get("objects") or []
+    eff_operations = c_ops or file_data.get("operations") or []
+    eff_rules = c_rules or file_data.get("rules") or []
+    eff_metrics = c_metrics or file_data.get("metrics") or []
+    segmentation_options = c_seg
+    consultation_messages = c_msgs
+    flow_stages = c_flow
+    if not eff_objects and not eff_operations and not eff_rules and not eff_metrics:
+        return {
+            "ok": False,
+            "error": (
+                "蓝图不能为空：请传入非空的 objects（每个对象只需 name、summary 及可选 tables 列表）"
+                "以及 operations/rules/metrics，或传入包含蓝图 JSON 的 blueprint_file 文件路径。"
+            ),
+        }
+
     proposal = {
-        "model_name": model_name,
-        "boundary_text": boundary_text,
-        "segmentation_mode": segmentation_mode,
-        "segmentation_options": segmentation_options or [],
-        "objects": objects or [],
-        "operations": operations or [],
-        "rules": rules or [],
-        "metrics": metrics or [],
-        "consultation_summary": consultation_summary,
-        "consultation_messages": consultation_messages or [],
-        "flow_stages": flow_stages or [],
+        "model_name": model_name or file_data.get("model_name") or "",
+        "boundary_text": boundary_text or file_data.get("boundary_text") or "",
+        "segmentation_mode": segmentation_mode or file_data.get("segmentation_mode") or "",
+        "segmentation_options": segmentation_options or file_data.get("segmentation_options") or [],
+        "objects": eff_objects,
+        "operations": eff_operations,
+        "rules": eff_rules,
+        "metrics": eff_metrics,
+        "consultation_summary": consultation_summary or file_data.get("consultation_summary") or "",
+        "consultation_messages": consultation_messages or file_data.get("consultation_messages") or [],
+        "flow_stages": flow_stages or file_data.get("flow_stages") or [],
     }
     return await asyncio.to_thread(engine.submit_blueprint_proposal, _sid(session_id), proposal)
 
@@ -144,23 +268,32 @@ async def modeling_submit_blueprint(
 @admin_mcp.tool(name="modeling_confirm_blueprint")
 async def modeling_confirm_blueprint(
     session_id: str = "",
+    model_name: str | None = None,
     boundary_text: str | None = None,
     segmentation_mode: str | None = None,
-    objects: list[dict[str, Any]] | None = None,
-    operations: list[dict[str, Any]] | None = None,
-    rules: list[dict[str, Any]] | None = None,
-    metrics: list[dict[str, Any]] | None = None,
+    objects: list[dict[str, Any]] | str | None = None,
+    operations: list[dict[str, Any]] | str | None = None,
+    rules: list[dict[str, Any]] | str | None = None,
+    metrics: list[dict[str, Any]] | str | None = None,
 ) -> dict[str, Any]:
     """用户确认建模方案后锁定术语表（.modeling-state/symbol_table.json）。"""
+    try:
+        c_objects = _coerce_list(objects, "objects")
+        c_operations = _coerce_list(operations, "operations")
+        c_rules = _coerce_list(rules, "rules")
+        c_metrics = _coerce_list(metrics, "metrics")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     return await asyncio.to_thread(
         engine.confirm_and_freeze_blueprint,
         _sid(session_id),
+        model_name=model_name,
         boundary_text=boundary_text,
         segmentation_mode=segmentation_mode,
-        objects=objects,
-        operations=operations,
-        rules=rules,
-        metrics=metrics,
+        objects=c_objects,
+        operations=c_operations,
+        rules=c_rules,
+        metrics=c_metrics,
     )
 
 
@@ -186,17 +319,22 @@ async def modeling_submit_experience(
 @admin_mcp.tool(name="modeling_commit_experience")
 async def modeling_commit_experience(
     session_id: str = "",
-    decisions: dict[str, str] | None = None,
+    decisions: dict[str, str] | str | None = None,
     approver: str = "业务专家",
-    revisions: dict[str, str] | None = None,
+    revisions: dict[str, str] | str | None = None,
 ) -> dict[str, Any]:
     """将人工签批通过的脱敏经验写入 instances/experiences.jsonl。"""
+    try:
+        c_decisions = _coerce_dict(decisions, "decisions") or {}
+        c_revisions = _coerce_dict(revisions, "revisions")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     st = await asyncio.to_thread(
         engine.commit_experience_decisions,
         _sid(session_id),
-        decisions or {},
+        c_decisions,
         approver,
-        revisions,
+        c_revisions,
     )
     return {
         "ok": True,
@@ -278,26 +416,33 @@ async def modeling_extract_abox_instances(
 @author_mcp.tool(name="modeling_plan_compute_modules")
 async def modeling_plan_compute_modules(
     session_id: str = "",
-    nodes: dict[str, str] | None = None,
-    edges: list[list[str]] | None = None,
-    sink_entities: list[str] | None = None,
+    nodes: dict[str, str] | str | None = None,
+    edges: list[list[str]] | str | None = None,
+    sink_entities: list[str] | str | None = None,
     primary_edges_only: bool = True,
-    target_node_ids: list[str] | None = None,
+    target_node_ids: list[str] | str | None = None,
 ) -> dict[str, Any]:
     """按依赖关系（Tarjan SCC + 拓扑分层）拆解计算步骤计划。"""
+    try:
+        c_nodes = _coerce_dict(nodes, "nodes")
+        c_edges = _coerce_list(edges, "edges")
+        c_sinks = _coerce_list(sink_entities, "sink_entities")
+        c_targets = _coerce_list(target_node_ids, "target_node_ids")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     norm_edges = (
-        [(str(e[0]), str(e[1])) for e in edges if isinstance(e, list) and len(e) >= 2]
-        if isinstance(edges, list)
+        [(str(e[0]), str(e[1])) for e in c_edges if isinstance(e, list) and len(e) >= 2]
+        if isinstance(c_edges, list)
         else None
     )
     return await asyncio.to_thread(
         engine.plan_session_compute_modules,
         _sid(session_id),
-        nodes=nodes,
+        nodes=c_nodes,
         edges=norm_edges,
-        sink_entities=sink_entities,
+        sink_entities=c_sinks,
         primary_edges_only=primary_edges_only,
-        target_node_ids=target_node_ids,
+        target_node_ids=c_targets,
     )
 
 
@@ -305,16 +450,20 @@ async def modeling_plan_compute_modules(
 async def modeling_generate_compute_unit(
     session_id: str = "",
     unit_name: str = "primary_solver",
-    smoke_params: dict[str, Any] | None = None,
+    smoke_params: dict[str, Any] | str | None = None,
     extra_requirements: str = "",
     max_repair_rounds: int = 2,
 ) -> dict[str, Any]:
     """按计划生成 compute/<unit_name>/ 计算步骤并基于只读数据副本完成试算验真。"""
+    try:
+        c_smoke = _coerce_dict(smoke_params, "smoke_params")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     return await asyncio.to_thread(
         engine.run_stage2_generate_compute_unit,
         _sid(session_id),
         unit_name=unit_name,
-        smoke_params=smoke_params,
+        smoke_params=c_smoke,
         extra_requirements=extra_requirements,
         max_repair_rounds=max_repair_rounds,
     )
@@ -425,14 +574,27 @@ async def modeling_grade_answers(
     grader_mode: str = "auto",
     concurrency: int = 6,
     suite_name: str = "模型自测题集",
+    references: dict[str, Any] | list[Any] | str | None = None,
+    references_file: str | None = None,
 ) -> dict[str, Any]:
-    """对知识消费专家落盘的作答执行独立确定性或盲评评分，刷新效果验证视图。"""
+    """对知识消费专家落盘的作答执行独立确定性或盲评评分，刷新效果验证视图。
+
+    重要：知识消费专家盲测作答时通常不含参考答案。请结果核验员先依据原始资料整理标准答案，
+    并通过 references（按题号或题干映射的字典/列表）或 references_file（JSON 文件路径）传入，
+    缺参考答案的题目会标记为 ungraded 而不会自动判满分。
+    """
+    try:
+        c_refs = _coerce_dict_or_list(references, "references")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     return await asyncio.to_thread(
         engine.run_grade_eval_answers,
         _sid(session_id),
         grader_mode=grader_mode,
         concurrency=concurrency,
         suite_name=suite_name,
+        references=c_refs,
+        references_file=references_file,
     )
 
 
@@ -476,7 +638,7 @@ async def modeling_query_snapshot(
     sql: str = "",
     limit: int = 50,
 ) -> dict[str, Any]:
-    """对只读 snapshot.sqlite 执行 SQL SELECT 查询。"""
+    """对已上传数据表落盘的只读 snapshot.sqlite 执行 SQL SELECT 查询（不含本体/规则/ABox表；查业务实例请用 modeling_query_abox，查规则请用 modeling_search_ontology）。"""
     return await asyncio.to_thread(engine.query_readonly_snapshot, _sid(session_id), sql, limit=limit)
 
 
@@ -516,11 +678,15 @@ async def modeling_get_instances(
 async def modeling_run_compute_unit(
     session_id: str = "",
     unit_name: str = "",
-    params: dict[str, Any] | None = None,
+    params: dict[str, Any] | str | None = None,
 ) -> dict[str, Any]:
-    """在只读沙箱中运行指定计算步骤并返回确定性计算结果。"""
+    """在只读沙箱中运行指定计算步骤并返回确定性计算结果（params 传单次试算的 JSON 对象）。"""
+    try:
+        c_params = _coerce_dict(params, "params") or {}
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     return await asyncio.to_thread(
-        engine.run_compute_unit_session, _sid(session_id), unit_name=unit_name, params=params or {}
+        engine.run_compute_unit_session, _sid(session_id), unit_name=unit_name, params=c_params
     )
 
 
@@ -539,7 +705,7 @@ async def modeling_ask_consumer(
 @consume_mcp.tool(name="modeling_batch_answer_cases")
 async def modeling_batch_answer_cases(
     session_id: str = "",
-    cases: list[dict[str, Any]] | None = None,
+    cases: list[dict[str, Any]] | str | None = None,
     cases_file: str | None = None,
     mode: str = "qa_agent",
     unit_name: str = "",
@@ -549,10 +715,14 @@ async def modeling_batch_answer_cases(
     only_failed_from_prev: bool = False,
 ) -> dict[str, Any]:
     """隔离只读并行作答整套测试题并落盘，交由结果核验员独立评分。"""
+    try:
+        c_cases = _coerce_list(cases, "cases")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     return await asyncio.to_thread(
         engine.run_batch_answer_cases,
         _sid(session_id),
-        cases=cases,
+        cases=c_cases,
         cases_file=cases_file,
         mode=mode,
         unit_name=unit_name,

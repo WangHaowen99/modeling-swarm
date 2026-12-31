@@ -16,7 +16,7 @@ description: 面向任意业务资料的通用知识与计算建模参考思路�
 2. **按资料形态决定投入哪些专家**
    - **有数据表/Excel/数据库**：安排数据探查员用 `modeling_query_snapshot` 核对真实表名、主键、跨表关联和字段编码口径。
    - **有长文档/制度/规范**：按需调用 `modeling_map_extract_chunks` 提取核心业务对象、规则、指标与原文行号，局部歧义再用 `modeling_read_chunk` / `modeling_read_source_line` 复核。
-   - **复杂任务或用户希望先对齐范围**：汇总各方发现后调用 `modeling_submit_blueprint` 呈现《建模方案确认卡》，待用户确认后再调用 `modeling_confirm_blueprint` 锁定术语表。
+   - **复杂任务或用户希望先对齐范围**：由架构师整合方案（推荐写入结构化 JSON 文件），再由**建模负责人（`leader`）**调用 `modeling_submit_blueprint`（传 `blueprint_file` 路径或精简的 `objects/operations/rules/metrics` 列表，切勿传空列表）呈现《建模方案确认卡》并保留 `workswarm-card` 代码块，待用户确认后由 `leader` 调用 `modeling_confirm_blueprint` 锁定术语表。
    - **增量微调或简单改动**：不必重新走全套方案会诊，直接用 `modeling_write_artifact` 或 `modeling_apply_surgical_diff` 精准修改即可。
 
 3. **构建模型产物（按需组合）**

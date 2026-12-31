@@ -1364,6 +1364,11 @@ def submit_blueprint_proposal(
     operations = _normalize_blueprint_items(proposal.get("operations"), kind="operation")
     rules = _normalize_blueprint_items(proposal.get("rules"), kind="rule")
     metrics = _normalize_blueprint_items(proposal.get("metrics"), kind="metric")
+    if not objects and not operations and not rules and not metrics:
+        return {
+            "ok": False,
+            "error": "蓝图不能为空：请至少提供非空的 objects 列表（含 name、summary 及可选 tables）。",
+        }
 
     # Normalize consultation members & handoffs from the real expert team
     raw_members = proposal.get("consultation_members") or []
@@ -1516,6 +1521,7 @@ def save_blueprint_draft_choices(
 def confirm_and_freeze_blueprint(
     session_id: str,
     *,
+    model_name: str | None = None,
     boundary_text: str | None = None,
     segmentation_mode: str | None = None,
     objects: list[Any] | None = None,
@@ -1532,6 +1538,9 @@ def confirm_and_freeze_blueprint(
             "ok": False,
             "error": "当前会话尚未提交有效的建模方案（蓝图为空）。请先调用 modeling_submit_blueprint 提交方案并等待用户确认。",
         }
+    if model_name is not None and model_name.strip():
+        state["model_name"] = model_name.strip()
+        bp["object_name"] = model_name.strip()
     if boundary_text is not None and boundary_text.strip():
         bp["boundary_text"] = boundary_text.strip()
     if segmentation_mode is not None and segmentation_mode.strip():
@@ -2882,6 +2891,8 @@ def run_grade_eval_answers(
     grader_mode: str = "auto",
     concurrency: int = 6,
     suite_name: str = "模型自测题集",
+    references: dict[str, Any] | list[Any] | None = None,
+    references_file: str | None = None,
     llm: SessionLLMClient | None = None,
 ) -> dict[str, Any]:
     """`result_verifier` independent grading tool: grades eval_answers.json and updates right-panel Eval Tab."""
@@ -2893,6 +2904,8 @@ def run_grade_eval_answers(
         grader_mode=grader_mode,
         concurrency=concurrency,
         suite_name=suite_name,
+        references=references,
+        references_file=references_file,
     )
     if report.get("ok"):
         state = state_store.load_session_state(session_id) or _empty_state(session_id)

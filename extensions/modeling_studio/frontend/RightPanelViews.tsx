@@ -1724,11 +1724,17 @@ export function EvalViewTab({ sessionId }: { sessionId: string | null }) {
             </span>
           </div>
           <div className="ms-run-meta-bar" style={{ marginBottom: 8 }}>
-            <span>通过：{evalSuite.pass}/{evalSuite.total}</span>
+            <span>通过：{evalSuite.pass}/{evalSuite.graded ?? evalSuite.total}</span>
             <span>部分通过：{evalSuite.partial}</span>
             <span>未通过：{evalSuite.fail}</span>
+            {(evalSuite.ungraded ?? 0) > 0 && <span>待补参考答案：{evalSuite.ungraded}</span>}
             <span>总耗时：{evalSuite.total_elapsed_s.toFixed(1)} 秒</span>
           </div>
+          {evalSuite.warning && (
+            <div className="ms-banner ms-banner--warn" style={{ marginBottom: 8 }}>
+              {evalSuite.warning}
+            </div>
+          )}
           <div className="ms-table-wrap">
             <table className="ms-table">
               <thead>
@@ -1748,12 +1754,18 @@ export function EvalViewTab({ sessionId }: { sessionId: string | null }) {
                         className={`ms-pill ${
                           c.verdict === 'pass'
                             ? 'ms-pill--success'
-                            : c.verdict === 'partial'
+                            : c.verdict === 'partial' || c.verdict === 'ungraded'
                               ? 'ms-pill--warn'
                               : 'ms-pill--danger'
                         }`}
                       >
-                        {c.verdict === 'pass' ? '通过' : c.verdict === 'partial' ? '部分通过' : '未通过'}
+                        {c.verdict === 'pass'
+                          ? '通过'
+                          : c.verdict === 'partial'
+                            ? '部分通过'
+                            : c.verdict === 'ungraded'
+                              ? '待评'
+                              : '未通过'}
                       </span>
                     </td>
                     <td title={c.question}>{c.question.slice(0, 48)}{c.question.length > 48 ? '…' : ''}</td>

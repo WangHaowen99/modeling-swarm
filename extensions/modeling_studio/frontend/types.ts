@@ -289,7 +289,7 @@ export interface ModelingVerifyIssue {
 export interface ModelingEvalCaseResult {
   id: string;
   question: string;
-  verdict: 'pass' | 'partial' | 'fail';
+  verdict: 'pass' | 'partial' | 'fail' | 'ungraded';
   score: number;
   reason: string;
   recommended_items?: string[];
@@ -304,6 +304,9 @@ export interface ModelingEvalSuiteReport {
   grader_mode: string;
   run_number?: number;
   total: number;
+  graded?: number;
+  ungraded?: number;
+  warning?: string;
   pass: number;
   partial: number;
   fail: number;

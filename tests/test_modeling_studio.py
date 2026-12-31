@@ -19,7 +19,15 @@ from jiuwenswarm.extensions.modeling_studio.extension import (
 
 
 def _repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
+    here = Path(__file__).resolve()
+    cand = here.parent.parent
+    if (cand / "mcp" / "server.py").is_file():
+        return cand
+    for parent in here.parents:
+        res = parent / "jiuwenswarm" / "resources" / "modeling_studio"
+        if (res / "mcp" / "server.py").is_file():
+            return res
+    return cand
 
 
 def _load_guard_rail_class() -> type:
@@ -1886,3 +1894,209 @@ def test_stage1_map_cache_invalidates_when_include_dossiers_changes(
     assert r1["ok"] and r2.get("cached") is True
     assert r3.get("cached") is not True
     assert calls == [False, True]
+
+
+def test_grade_eval_answers_marks_missing_reference_ungraded_and_supports_verifier_references(
+    tmp_path: Path,
+) -> None:
+    from jiuwenswarm.extensions.modeling_studio.backend.core.eval_runner import grade_eval_answers
+
+    ws = tmp_path / "ws_grade"
+    (ws / ".modeling-state").mkdir(parents=True, exist_ok=True)
+    (ws / ".modeling-state" / "eval_answers.json").write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "mode": "qa_agent",
+                "model_digest": "abc123",
+                "elapsed_s": 1.2,
+                "answers": [
+                    {
+                        "id": "case-1",
+                        "question": "B级客户申请出口保理是否准入？",
+                        "answer": "不准入，低于A-级门槛。",
+                        "reference": "",
+                    },
+                    {
+                        "id": "case-2",
+                        "question": "AA-级客户出口订单融资最高比例？",
+                        "answer": "最高90%，最长6个月。",
+                        "reference": "",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeJudgeLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat(self, *, stage: str, system: str, user: str, **kwargs: Any) -> str:
+            self.calls += 1
+            assert stage == "eval_blind_judge"
+            if "不准入" in user:
+                return '{"verdict": "pass", "reason": "准入判断正确", "missing_points": [], "wrong_points": []}'
+            return '{"verdict": "partial", "reason": "缺少封闭管理说明", "missing_points": ["封闭管理"], "wrong_points": []}'
+
+        def summary(self) -> dict[str, Any]:
+            return {"model_name": "fake-judge", "provider": "OpenAI", "llm_calls": self.calls}
+
+        def close(self) -> None:
+            pass
+
+    # 1) Without references -> NEVER auto-pass with 1.0!
+    llm0 = _FakeJudgeLLM()
+    rep0 = grade_eval_answers(ws, llm=llm0, suite_name="盲测无参考答案")  # type: ignore[arg-type]
+    assert rep0["ok"] is True
+    assert rep0["ungraded"] == 2
+    assert rep0["graded"] == 0
+    assert rep0["pass"] == 0
+    assert rep0["weighted_score"] == 0.0
+    assert rep0["strict_pass_rate"] == 0.0
+    assert rep0.get("warning")
+    assert all(c["verdict"] == "ungraded" for c in rep0["cases"])
+    assert llm0.calls == 0
+
+    # 2) With verifier-supplied references dict -> real LLM judge runs!
+    llm1 = _FakeJudgeLLM()
+    rep1 = grade_eval_answers(
+        ws,
+        llm=llm1,  # type: ignore[arg-type]
+        suite_name="盲测带参考答案",
+        references={
+            "case-1": "B级低于A-级门槛，不准入。",
+            "case-2": "AA-级最高90%，最长6个月，需封闭管理。",
+        },
+    )
+    assert rep1["ok"] is True
+    assert rep1["ungraded"] == 0
+    assert rep1["graded"] == 2
+    assert rep1["pass"] == 1
+    assert rep1["partial"] == 1
+    assert rep1["weighted_score"] == 0.75
+    assert llm1.calls == 2
+
+    # 3) With references_file -> also works!
+    ref_file = tmp_path / "refs.json"
+    ref_file.write_text(
+        json.dumps(
+            [
+                {"id": "case-1", "reference": "B级不准入"},
+                {"id": "case-2", "reference": "最高90%，最长6个月"},
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    llm2 = _FakeJudgeLLM()
+    rep2 = grade_eval_answers(ws, llm=llm2, suite_name="盲测文件参考答案", references_file=str(ref_file))  # type: ignore[arg-type]
+    assert rep2["graded"] == 2
+    assert llm2.calls == 2
+
+
+def test_mcp_server_parameter_coercion_and_blueprint_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import importlib.util
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    mcp_path = _repo_root() / "mcp" / "server.py"
+    spec = importlib.util.spec_from_file_location("modeling_mcp_server_test_mod", mcp_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    sid = "sess-mcp-coerce"
+    bp_file = tmp_path / "bp.json"
+    bp_file.write_text(
+        json.dumps(
+            {
+                "model_name": "测试贸易融资模型",
+                "objects": [{"name": "出口保理", "summary": "应收账款保理"}],
+                "operations": [{"name": "申请保理", "summary": "提交保理申请"}],
+                "rules": [{"name": "评级准入", "summary": "A-级以上"}],
+                "metrics": [{"name": "融资比例上限", "summary": "不超过80%"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # Empty blueprint rejected
+    submit_fn = getattr(mod.modeling_submit_blueprint, "fn", mod.modeling_submit_blueprint)
+    confirm_fn = getattr(mod.modeling_confirm_blueprint, "fn", mod.modeling_confirm_blueprint)
+    res_empty = asyncio.run(submit_fn(session_id=sid))
+    assert res_empty["ok"] is False
+
+    # blueprint_file loads cleanly
+    res_bp = asyncio.run(submit_fn(session_id=sid, blueprint_file=str(bp_file)))
+    assert res_bp["ok"] is True
+
+    # modeling_confirm_blueprint accepts extra model_name without error
+    res_cf = asyncio.run(confirm_fn(session_id=sid, model_name="国际贸易融资模型"))
+    assert res_cf["ok"] is True
+
+    # Coercion helpers handle JSON strings cleanly
+    assert mod._coerce_dict('{"credit_grade": "AA-", "amount": 100}', "params") == {
+        "credit_grade": "AA-",
+        "amount": 100,
+    }
+    assert mod._coerce_dict_or_list('{"case-1": "不准入"}', "references") == {"case-1": "不准入"}
+    assert mod._coerce_list('["出口保理"]', "ids") == ["出口保理"]
+
+
+def test_guard_rail_isolates_consumer_without_leaking_identity_across_members(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import importlib.util
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    rail_path = _repo_root() / "rails" / "modeling_studio_guard" / "rail.py"
+    spec = importlib.util.spec_from_file_location("modeling_guard_rail_test_mod", rail_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    sid = "web_1a2c98b3ca5_deadbeef0001"
+    # Activate modeling session
+    doc = tmp_path / "doc.md"
+    doc.write_text("# 规则\nA-级以上准入。\n", encoding="utf-8")
+    engine.prepare_session_sources(sid, file_paths=[str(doc)], classify=False)
+
+    rail = mod.ModelingStudioGuardRail()
+    consumer_agent = SimpleNamespace(card=SimpleNamespace(id=f"jiuwen_team_{sid}_model_consumer", name="知识消费专家"))
+    architect_agent = SimpleNamespace(card=SimpleNamespace(id=f"jiuwen_team_{sid}_model_architect", name="模型架构师"))
+
+    # Even if init was called with consumer_agent, ctx.agent must govern per-call identity!
+    rail.init(consumer_agent)
+
+    def _make_ctx(agent: Any, tool_name: str, args: dict[str, Any] | None = None) -> Any:
+        return SimpleNamespace(
+            agent=agent,
+            session=SimpleNamespace(session_id=f"jiuwen_team_{sid}"),
+            inputs=SimpleNamespace(tool_name=tool_name, tool_args=dict(args or {}), tool_result=None),
+            extra={},
+        )
+
+    # 1) Consumer blocked on read_file, allowed on tool_search
+    ctx_c_read = _make_ctx(consumer_agent, "read_file", {"file_path": str(doc)})
+    asyncio.run(rail.before_tool_call(ctx_c_read))
+    assert ctx_c_read.extra.get("_skip_tool") is True
+    assert "CONSUMER_ISOLATION_BLOCKED" in str(getattr(ctx_c_read.inputs, "tool_result", None) or ctx_c_read.extra.get("_tool_result"))
+
+    ctx_c_search = _make_ctx(consumer_agent, "tool_search", {"query": "modeling"})
+    asyncio.run(rail.before_tool_call(ctx_c_search))
+    assert not ctx_c_search.extra.get("_skip_tool")
+
+    # 2) Architect on the same rail instance MUST NOT inherit consumer block!
+    ctx_a_read = _make_ctx(architect_agent, "read_file", {"file_path": str(doc)})
+    asyncio.run(rail.before_tool_call(ctx_a_read))
+    assert not ctx_a_read.extra.get("_skip_tool")
