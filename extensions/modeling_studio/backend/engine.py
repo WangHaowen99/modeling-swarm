@@ -20,6 +20,7 @@ from typing import Any
 from agent_gateway.common.attachment_safety import safe_session_dirname
 from jiuwenswarm.common.utils import get_agent_sessions_dir
 from jiuwenswarm.extensions.modeling_studio.backend import store as state_store
+from jiuwenswarm.extensions.modeling_studio.backend import contracts
 from jiuwenswarm.extensions.modeling_studio.backend.core.abox_engine import (
     ABoxQueryEngine,
     extract_and_build_abox_concurrent,
@@ -1538,6 +1539,9 @@ def submit_blueprint_proposal(
     ws = get_session_workspace(session_id)
     state = state_store.load_session_state(session_id) or _empty_state(session_id)
 
+    if not isinstance(proposal, dict):
+        return {"ok": False, "error": contracts.format_contract_rejection("blueprint", ["蓝图必须是 JSON 对象。"])}
+
     model_name = str(proposal.get("model_name") or state.get("model_name") or "业务领域模型").strip()
     schema_profile = _load_json_if_exists(ws / "resource" / "schema_profile.json") or {}
     tables = schema_profile.get("tables") or {}
@@ -1545,16 +1549,29 @@ def submit_blueprint_proposal(
     operations = _normalize_blueprint_items(proposal.get("operations"), kind="operation")
     rules = _normalize_blueprint_items(proposal.get("rules"), kind="rule")
     metrics = _normalize_blueprint_items(proposal.get("metrics"), kind="metric")
-    if not objects and not operations and not rules and not metrics:
-        return {
-            "ok": False,
-            "error": "蓝图不能为空：请至少提供非空的 objects 列表（含 name、summary 及可选 data_source）。",
+
+    drop_errs: list[str] = []
+    for key, normed in (("objects", objects), ("operations", operations), ("rules", rules), ("metrics", metrics)):
+        raw_val = proposal.get(key)
+        if raw_val is not None and not isinstance(raw_val, list):
+            drop_errs.append(f"`{key}` 必须是数组。")
+        elif isinstance(raw_val, list) and raw_val and not normed:
+            drop_errs.append(f"`{key}` 非空但未能解析出任何有效条目，请确保每项包含标准字段 `name`（绑定物理表附 `data_source`）。")
+    if drop_errs:
+        return {"ok": False, "error": contracts.format_contract_rejection("blueprint", drop_errs)}
+
+    bp_errs = contracts.validate_blueprint_payload(
+        {
+            "model_name": model_name,
+            "boundary_text": proposal.get("boundary_text") or "",
+            "objects": objects,
+            "operations": operations,
+            "rules": rules,
+            "metrics": metrics,
         }
-    if isinstance(proposal.get("objects"), list) and proposal.get("objects") and not objects:
-        return {
-            "ok": False,
-            "error": "蓝图 objects 字段未能解析出任何有效对象名称，请确保每项包含标准字段 `name`（绑定物理表时附 `data_source`）。",
-        }
+    )
+    if bp_errs:
+        return {"ok": False, "error": contracts.format_contract_rejection("blueprint", bp_errs)}
 
     # Normalize consultation members & handoffs from the real expert team
     raw_members = proposal.get("consultation_members") or []
@@ -2603,6 +2620,11 @@ def publish_or_discard_model(
             )
         if ev and ev.get("needs_reverify"):
             raise ValueError("模型在最近一次质量检查后有改动，建议先重新执行质量检查（modeling_run_verify）后再发布。")
+        er_data = _load_json_if_exists(ws / ".modeling-state" / "eval_report.json")
+        if isinstance(er_data, dict):
+            er_errs = contracts.validate_eval_report_artifact(er_data)
+            if er_errs:
+                raise ValueError("盲测评卷尚未达标，禁止发布：" + "；".join(er_errs))
 
     resolved_version = str(version or state.get("target_version") or "v1.0.0").strip() or "v1.0.0"
     rel_dir = state_store.get_session_dir(session_id) / "releases" / resolved_version
@@ -3040,9 +3062,24 @@ def run_batch_answer_cases(
 ) -> dict[str, Any]:
     """`model_consumer` batch answering tool: concurrent isolated answering saved to eval_answers.json."""
     ws = get_session_workspace(session_id)
+    if not cases and cases_file:
+        cf = Path(cases_file).expanduser().resolve()
+        if not cf.is_file():
+            return {"ok": False, "error": contracts.format_contract_rejection("eval_cases", [f"测试题文件不存在：{cases_file}"], file_hint=cases_file)}
+        try:
+            raw_cf = json.loads(cf.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return {"ok": False, "error": contracts.format_contract_rejection("eval_cases", [f"测试题文件 JSON 解析失败：{exc}"], file_hint=cases_file)}
+        c_errs = contracts.validate_eval_cases_payload(raw_cf)
+        if c_errs:
+            return {"ok": False, "error": contracts.format_contract_rejection("eval_cases", c_errs, file_hint=cases_file)}
+    elif cases is not None:
+        c_errs = contracts.validate_eval_cases_payload(cases)
+        if c_errs:
+            return {"ok": False, "error": contracts.format_contract_rejection("eval_cases", c_errs)}
     norm = _load_cases_input(cases, cases_file)
     if not norm:
-        return {"ok": False, "error": "未提供有效测试题（请传 cases 列表或存在的 cases_file 路径）。"}
+        return {"ok": False, "error": contracts.format_contract_rejection("eval_cases", ["未提供有效测试题（请传 cases 列表或存在的 cases_file 路径）。"])}
     res = batch_answer_cases(
         ws,
         norm,
@@ -3083,6 +3120,34 @@ def run_grade_eval_answers(
 ) -> dict[str, Any]:
     """`result_verifier` independent grading tool: grades eval_answers.json and updates right-panel Eval Tab."""
     ws = get_session_workspace(session_id)
+    if references is None and references_file:
+        rf = Path(references_file).expanduser().resolve()
+        if not rf.is_file():
+            return {"ok": False, "error": contracts.format_contract_rejection("eval_references", [f"参考答案文件不存在：{references_file}"], file_hint=references_file)}
+        try:
+            raw_rf = json.loads(rf.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return {"ok": False, "error": contracts.format_contract_rejection("eval_references", [f"参考答案文件 JSON 解析失败：{exc}"], file_hint=references_file)}
+        ans_doc = _load_json_if_exists(ws / ".modeling-state" / "eval_answers.json") or {}
+        r_errs = contracts.validate_eval_references_payload(raw_rf, answers=ans_doc.get("answers") or None)
+        if r_errs:
+            return {"ok": False, "error": contracts.format_contract_rejection("eval_references", r_errs, file_hint=references_file)}
+    elif references is not None:
+        ans_doc = _load_json_if_exists(ws / ".modeling-state" / "eval_answers.json") or {}
+        r_errs = contracts.validate_eval_references_payload(references, answers=ans_doc.get("answers") or None)
+        if r_errs:
+            return {"ok": False, "error": contracts.format_contract_rejection("eval_references", r_errs)}
+    else:
+        ans_doc = _load_json_if_exists(ws / ".modeling-state" / "eval_answers.json") or {}
+        answers_list = ans_doc.get("answers") if isinstance(ans_doc.get("answers"), list) else []
+        if answers_list and any(not str((a or {}).get("reference") or "").strip() and not isinstance((a or {}).get("expected"), dict) for a in answers_list if isinstance(a, dict)):
+            return {
+                "ok": False,
+                "error": contracts.format_contract_rejection(
+                    "eval_references",
+                    ["盲测答卷不含标准答案，调用 modeling_grade_answers 时必须传入 `references` 或 `references_file`。"],
+                ),
+            }
     report = grade_eval_answers(
         ws,
         session_id=session_id,
